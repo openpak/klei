@@ -203,34 +203,63 @@ func (r *rewardsInventory) follow(ctx context.Context) {
 	started := false
 	for ctx.Err() == nil {
 		if !started {
-			pc, cancel := context.WithTimeout(authed(ctx), 5*time.Second)
-			resp, err := ev.PollEvents(pc, &accountv1.PollEventsRequest{SinceVersion: 1 << 62, Limit: 1})
-			cancel()
-			if err == nil {
-				since, started = resp.GetMaxVersion(), true
+			v, err := headVersion(authed(ctx), ev)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				log.Printf("[klei] account core head version: %v; retrying in 5s", err)
+				select {
+				case <-ctx.Done():
+				case <-time.After(5 * time.Second):
+				}
+				continue
+			}
+			since, started = v, true
+			log.Printf("[klei] account core event stream ready at version %d", since)
+		}
+		stream, err := ev.SubscribeAccountEvents(authed(ctx), &accountv1.SubscribeAccountEventsRequest{SinceVersion: since})
+		for err == nil {
+			var e *accountv1.InvalidationEvent
+			if e, err = stream.Recv(); err != nil {
+				break
+			}
+			if v := e.GetVersion(); v > since {
+				since = v
+			}
+			if e.GetType() == "entitlement_changed" && e.GetSubjectId() == rewardsGame {
+				if n := r.drop(e.GetAccountId()); n > 0 {
+					log.Printf("[klei] inventory refreshed for %d player(s) after entitlement_changed", n)
+				}
 			}
 		}
-		if started {
-			stream, err := ev.SubscribeAccountEvents(authed(ctx), &accountv1.SubscribeAccountEventsRequest{SinceVersion: since})
-			for err == nil {
-				var e *accountv1.InvalidationEvent
-				if e, err = stream.Recv(); err != nil {
-					break
-				}
-				since = e.GetVersion()
-				if e.GetType() == "entitlement_changed" && e.GetSubjectId() == rewardsGame {
-					if n := r.drop(e.GetAccountId()); n > 0 {
-						log.Printf("[klei] inventory refreshed for %d player(s) after entitlement_changed", n)
-					}
-				}
-			}
-			if ctx.Err() == nil {
-				log.Printf("[klei] account events: %v (reconnecting)", err)
-			}
+		if ctx.Err() == nil {
+			log.Printf("[klei] account events: %v (reconnecting)", err)
 		}
 		select {
 		case <-ctx.Done():
 		case <-time.After(10 * time.Second):
+		}
+	}
+}
+
+// headVersion walks PollEvents from 0 to find the real current high-water mark.
+// Passing a huge SinceVersion like 1<<62 does not work because account's Poll clamps
+// MaxVersion = max(MaxVersion, sinceVersion), which would skip every future event.
+func headVersion(ctx context.Context, ev accountv1.EventsClient) (uint64, error) {
+	var since uint64
+	for {
+		pc, cancel := context.WithTimeout(ctx, 5*time.Second)
+		resp, err := ev.PollEvents(pc, &accountv1.PollEventsRequest{SinceVersion: since, Limit: 1000})
+		cancel()
+		if err != nil {
+			return 0, err
+		}
+		if mv := resp.GetMaxVersion(); mv > since {
+			since = mv
+		}
+		if len(resp.GetEvents()) < 1000 {
+			return since, nil
 		}
 	}
 }

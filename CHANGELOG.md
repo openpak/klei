@@ -1,5 +1,9 @@
 # Changelog — klei
 
+## v0.8.4 -- 2026-12-02
+
+- **Fix account-core event stream head discovery (`openpak/prds#141`):** `inventory.go` previously seeded `SubscribeAccountEvents` via `PollEvents(SinceVersion: 1<<62, Limit: 1)`, which the account core clamps to `MaxVersion = max(MaxVersion, sinceVersion)`, preventing any `entitlement_changed` events from ever arriving. Walk `PollEvents` from `0` to the true high-water mark once at startup and preserve `since` across reconnects.
+
 ## v0.8.3 -- 2026-11-06
 
 - Card #150: test that Rewards' recorded contents of every chest equal what kleid delivers.
