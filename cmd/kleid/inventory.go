@@ -8,7 +8,6 @@ package main
 import (
 	"bytes"
 	"context"
-	_ "embed"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -29,17 +28,25 @@ import (
 
 const rewardsGame = "dst"
 
-//go:embed packs.json
-var packsJSON []byte
-
-// packContents is what buying each Shop pack gives (tools/catalog/gen_catalog.py, from the game's misc_items.lua).
-var packContents = func() map[string][]string {
+func loadPackContents() map[string][]string {
 	m := map[string][]string{}
-	if err := json.Unmarshal(packsJSON, &m); err != nil {
-		panic("packs.json: " + err.Error())
+	path := strings.TrimSpace(os.Getenv("KLEI_PACKS_FILE"))
+	if path == "" {
+		path = "/data/dst-packs.json"
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return m
+	}
+	if err := json.Unmarshal(b, &m); err != nil {
+		log.Printf("klei: ignoring invalid pack file %s: %v", path, err)
+		return map[string][]string{}
 	}
 	return m
-}()
+}
+
+// packContents maps Shop pack refs to item grants, loaded from KLEI_PACKS_FILE (/data/dst-packs.json default).
+var packContents = loadPackContents()
 
 // expand turns owned Rewards items into the item keys the game lists: a pack is not kept, its contents are.
 func expand(refs []string) []string {

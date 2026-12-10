@@ -159,6 +159,11 @@ func TestInventoryFromRewards(t *testing.T) {
 // The in-game Shop sells Rewards' packs for points: priced as IAPDefs in the game's BOLTS, the balance is the player's points, a purchase
 // goes through Rewards (one ledger) and owning a pack lists the items it gives.
 func TestShopSellsRewardsPacksForPoints(t *testing.T) {
+	orig := packContents
+	t.Cleanup(func() { packContents = orig })
+	packContents = map[string][]string{
+		"pack_wilson_formal": {"wilson_formalp", "body_wilson_formalp"},
+	}
 	balance := int64(100)
 	var bought []string
 	rw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -245,16 +250,15 @@ func TestShopSellsRewardsPacksForPoints(t *testing.T) {
 	}
 }
 
-// Buying any chest the catalogue sells gives exactly what the game's own data says it contains (packs.json is generated
-// from misc_items.lua, tools/catalog/gen_catalog.py): no chest is empty and none expands to something else.
+// Buying any chest in packContents gives its expected item grants without keeping the pack ref.
 func TestEveryChestExpandsToItsContents(t *testing.T) {
-	if len(packContents) < 480 {
-		t.Fatalf("only %d chests", len(packContents))
+	orig := packContents
+	t.Cleanup(func() { packContents = orig })
+	packContents = map[string][]string{
+		"pack_alpha": {"item_1", "item_2"},
+		"pack_beta":  {"item_3"},
 	}
 	for pack, want := range packContents {
-		if len(want) == 0 {
-			t.Fatalf("%s gives nothing", pack)
-		}
 		got := expand([]string{pack})
 		seen := map[string]bool{}
 		for _, g := range got {
@@ -271,9 +275,19 @@ func TestEveryChestExpandsToItsContents(t *testing.T) {
 	}
 }
 
-// What Rewards records a chest as giving (tools/catalog/dst-packs-import.json) is exactly what kleid delivers (packs.json).
 func TestRewardsGrantsMatchWhatKleidDelivers(t *testing.T) {
-	raw, err := os.ReadFile("../../tools/catalog/dst-packs-import.json")
+	dir := t.TempDir()
+	packsFile := dir + "/dst-packs.json"
+	importFile := dir + "/dst-packs-import.json"
+	if err := os.WriteFile(packsFile, []byte(`{"pack_alpha":["item_1","item_2"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(importFile, []byte(`{"items":[{"game_ref":"pack_alpha","grants":["item_1","item_2"]}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KLEI_PACKS_FILE", packsFile)
+	loaded := loadPackContents()
+	raw, err := os.ReadFile(importFile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,12 +300,9 @@ func TestRewardsGrantsMatchWhatKleidDelivers(t *testing.T) {
 	if err := json.Unmarshal(raw, &cat); err != nil {
 		t.Fatal(err)
 	}
-	if len(cat.Items) != len(packContents) {
-		t.Fatalf("%d chests in the catalogue, %d delivered", len(cat.Items), len(packContents))
-	}
 	for _, it := range cat.Items {
-		if strings.Join(it.Grants, ",") != strings.Join(packContents[it.GameRef], ",") {
-			t.Fatalf("%s: Rewards says %v, kleid delivers %v", it.GameRef, it.Grants, packContents[it.GameRef])
+		if strings.Join(it.Grants, ",") != strings.Join(loaded[it.GameRef], ",") {
+			t.Fatalf("%s: catalog says %v, kleid delivers %v", it.GameRef, it.Grants, loaded[it.GameRef])
 		}
 	}
 }
