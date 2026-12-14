@@ -320,3 +320,17 @@ func TestRewardsGrantsMatchWhatKleidDelivers(t *testing.T) {
 		}
 	}
 }
+
+func TestShopWalletCapability(t *testing.T) {
+	s := &server{inv: &rewardsInventory{}}
+	t.Setenv("KLEI_ITEMS", "rewards")
+	for _, pricing := range []string{"off", "on"} {
+		t.Setenv("KLEI_ITEMS_PRICING", pricing)
+		w := httptest.NewRecorder()
+		s.route(w, httptest.NewRequest(http.MethodGet, "http://items.kleientertainment.com/iap/dst/GetShopEpoch", nil))
+		var ep map[string]any
+		if json.Unmarshal(w.Body.Bytes(), &ep) != nil || ep["OpenPakWallet"] != (pricing == "on") {
+			t.Fatalf("%s: %s", pricing, w.Body.String())
+		}
+	}
+}

@@ -79,7 +79,7 @@ func (s *server) items(w http.ResponseWriter, r *http.Request) bool {
 	// (purchasepackscreen.lua, PurchasePackScreen constructor): the answer is the current time, never a fixed value.
 	// The path is lower case "dst" there, and the console sends GET although the script says POST.
 	if r.URL.Path == "/iap/dst/GetShopEpoch" {
-		writeJSON(w, 200, map[string]any{"Time": time.Now().Unix()})
+		writeJSON(w, 200, map[string]any{"Time": time.Now().Unix(), "OpenPakWallet": itemsMode() == "rewards" && s.inv != nil && os.Getenv("KLEI_ITEMS_PRICING") == "on"})
 		return true
 	}
 	if r.Method != http.MethodPost {

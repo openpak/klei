@@ -453,3 +453,11 @@ game's own content and they work against real Klei.
 - **The listing is the host's.** A DST server listing has forty-odd fields from the host's build.
   `kleid` stores the object the host wrote and returns it unchanged, adding only `__rowId`.
   Two builds then agree with each other rather than with us.
+
+### Optional Shop refresh
+
+The existing Shop clock response includes the boolean `OpenPakWallet`.
+It is true only with Rewards inventory and Shop pricing enabled. A compatible
+client can then request GetAllItems on opening the Shop and revalidate every
+30 seconds while active. No account data is exposed by the clock. Stock
+clients ignore this field and refresh on **Log Out** followed by **Play!**.
