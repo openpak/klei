@@ -42,11 +42,13 @@ var (
 )
 
 func main() {
+	listeners := newHTTPGroup()
+	defer listeners.stop()
 	flag.Parse()
 	s := newServer(newIdentityClient(), *tokenSecret)
 	s.links = newLinksFromEnv()
 	s.inv = newRewardsInventory()
-	ctx := context.Background()
+	ctx := listeners.ctx
 	rw := emit.FromEnv("klei")
 	sess := emit.NewSessions(rw, sessionMetric, 0)
 	s.startStore(ctx, os.Getenv("KLEI_DATABASE_URL"), sess)
@@ -57,18 +59,22 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.route)
-	go func() {
+	{
 		h := http.NewServeMux()
 		h.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, 200, map[string]any{"status": "ok"})
 		})
 		h.HandleFunc("/internal/accounts/", eraseHandler("klei", s.Erase))
 		log.Printf("[klei] health on %s", *healthAddr)
-		log.Fatal(http.ListenAndServe(*healthAddr, h))
-	}()
+		listeners.listen(&http.Server{Addr: *healthAddr, Handler: h})
+	}
 
 	log.Printf("[klei] serving login and lobby-v2 on %s", *addr)
-	log.Fatal(http.ListenAndServe(*addr, httplog.Middleware(mux)))
+	listeners.listen(&http.Server{Addr: *addr, Handler: httplog.Middleware(mux)})
+	listeners.wait()
+	flush, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	rw.Close(flush)
 }
 
 type server struct {
