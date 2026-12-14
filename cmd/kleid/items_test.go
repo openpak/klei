@@ -99,7 +99,7 @@ func TestItemRepliesHaveTheShapeTheClientReads(t *testing.T) {
 	}
 }
 
-// KLEI_ITEMS=rewards: GetAllItems lists what Rewards says the player owns (asked by network identity), cached for a minute and
+// KLEI_ITEMS=rewards: GetAllItems lists what Rewards says the player owns (asked by network identity), revalidated on every read and
 // dropped when the account's entitlement changes; a player Rewards does not know owns nothing.
 func TestInventoryFromRewards(t *testing.T) {
 	calls := 0
@@ -110,11 +110,16 @@ func TestInventoryFromRewards(t *testing.T) {
 			http.Error(w, "no", 401)
 			return
 		}
+		if calls == 2 && r.Header.Get("If-None-Match") == `"first"` {
+			w.WriteHeader(304)
+			return
+		}
+		w.Header().Set("ETag", `"first"`)
 		o := []map[string]any{}
 		for _, t := range owned {
 			o = append(o, map[string]any{"game_ref": t})
 		}
-		json.NewEncoder(w).Encode(map[string]any{"account": "acc-1", "owned": o, "base": []any{}})
+		json.NewEncoder(w).Encode(map[string]any{"account": "acc-1", "balance": 42, "owned": o, "base": []any{}})
 	}))
 	defer rw.Close()
 	t.Setenv("KLEI_ITEMS", "rewards")
@@ -135,18 +140,23 @@ func TestInventoryFromRewards(t *testing.T) {
 	if it := list(); len(it) != 1 || it[0].(map[string]any)["ItemType"] != "wilson_formal" {
 		t.Fatalf("owned: %v", it)
 	}
-	list()
-	if calls != 1 {
-		t.Fatalf("rewards asked %d times within a minute, want 1", calls)
+	if len(list()) != 1 || calls != 2 {
+		t.Fatalf("rewards asked %d times times, want 2", calls)
 	}
 	owned = []string{"wilson_formal", "walter_formal"}
 	s.inv.drop("acc-1") // entitlement_changed
-	if it := list(); len(it) != 2 || calls != 2 {
+	if it := list(); len(it) != 2 || calls != 3 {
 		t.Fatalf("after the event: %v (calls %d)", it, calls)
 	}
 	// Rewards down: the last answer is served; a player never seen gets nothing.
 	rw.Close()
 	now = now.Add(2 * time.Minute)
+	if _, points := s.inv.owned(context.Background(), ku, "baas-1"); points != 0 {
+		t.Fatal("outage exposed cached points")
+	}
+	if got, _ := s.inv.owned(context.Background(), ku, "different"); len(got) != 0 {
+		t.Fatal("cached another identity")
+	}
 	if it := list(); len(it) != 2 {
 		t.Fatalf("outage: %v", it)
 	}
@@ -169,7 +179,7 @@ func TestShopSellsRewardsPacksForPoints(t *testing.T) {
 	rw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/internal/v1/adapter/shop":
-			json.NewEncoder(w).Encode(map[string]any{"items": []map[string]any{{"game_ref": "pack_wilson_formal", "slot": "pack", "price": 80}, {"game_ref": "wilson_formal", "slot": "skin", "price": 200}}})
+			json.NewEncoder(w).Encode(map[string]any{"balance": 0, "items": []map[string]any{{"game_ref": "pack_wilson_formal", "slot": "pack", "price": 80}, {"game_ref": "wilson_formal", "slot": "skin", "price": 200}}})
 		case "/internal/v1/adapter/inventory":
 			o := []map[string]any{}
 			for _, b := range bought {
@@ -236,8 +246,12 @@ func TestShopSellsRewardsPacksForPoints(t *testing.T) {
 	if !types["wilson_formalp"] || !types["body_wilson_formalp"] || types["pack_wilson_formal"] || inv["CurrencyMap"].(map[string]any)["BOLTS"] != float64(20) {
 		t.Fatalf("after purchase: %v", inv)
 	}
-	// Not enough points: the game's balance error.
+	// A purchase elsewhere must be visible even on an immediate reread.
 	balance = 10
+	if got := call("/clientitems/DST/GetAllItems", "")["CurrencyMap"].(map[string]any)["BOLTS"]; got != float64(10) {
+		t.Fatalf("stale balance %v", got)
+	}
+
 	if m := call("/iap/DST/PurchaseWithCurrency", `,"ItemType":"pack_wilson_formal","TransID":"t3","ExpectedPrice":80`); m["Error"] != true || m["ErrorCode"] != "E_BALANCE_MISMATCH" {
 		t.Fatalf("poor: %v", m)
 	}

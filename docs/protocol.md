@@ -363,9 +363,9 @@ The owner's console run showed the Shop stuck on "Loading...". From the game's L
 
 `KLEI_ITEMS=rewards` replaces the test list: `GetAllItems` lists the DST skins the player owns in Rewards. kleid names the player by network identity
 (`namespace=switch`, `subject` = the BAAS user id the Klei id was minted for, from the persisted Klei-id map) and asks Rewards'
-`GET /internal/v1/adapter/inventory?...&game=dst` with the events key it already holds (`REWARDS_EVENTS_URL`, `REWARDS_EVENTS_KEY`). Answers are cached 60 s per
-player and dropped at once on the account core's `entitlement_changed` (subject `dst`) through `SubscribeAccountEvents`; a Rewards outage serves the last answer for
-a day. An item's `ItemType` is its game key (`wilson_formal`); only keys Rewards marks deliverable are returned. A player nobody linked to an OpenPak account owns nothing.
+`GET /internal/v1/adapter/inventory?...&game=dst` with the events key it already holds (`REWARDS_EVENTS_URL`, `REWARDS_EVENTS_KEY`). Each inventory read revalidates the shared wallet through rewards-emit using the player's ETag.
+A balance change in another title invalidates that tag. During an outage only cosmetics for the same identity can be reused for a day.
+The counter returns zero until the service recovers. Checkout requires a transaction ID and displayed price. An item's `ItemType` is its game key (`wilson_formal`); only keys Rewards marks deliverable are returned. A player nobody linked to an OpenPak account owns nothing.
 
 **Equip is local.** DST has no equip call to the item server: the calls it makes are `GetAllItems`, `DailyGift`, `KeyValuesGetMulti/Set(Multi)`, `Swap`, `ValidateItems`,
 `SetItemOpened`, `OpenMysteryBox`, `RedeemCode`, `Tick`, `ReportMission`, `ReportUnknownItemType`, `VerifyGiftingReceipt` and the `iap/DST/*` shop calls. The chosen skin is kept
