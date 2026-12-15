@@ -32,6 +32,7 @@ import (
 	"net"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -59,6 +60,8 @@ const listingKeep = time.Hour
 type listing struct {
 	data     map[string]any // the host's own listing object, verbatim
 	platform string
+	owner    string // creator identity/token binding; never exposed in read responses
+	addr     string // observed creator IP for same-LAN NAT checks; never added to data
 	seen     time.Time
 	// written is whether a /lobby/write has given this row a whole listing. A row that only
 	// ever saw update/keepAlive (a host that wrote before this process started) has no name,
@@ -69,31 +72,57 @@ type listing struct {
 	created time.Time
 }
 
+type lobbyRow struct {
+	data map[string]any
+	addr string
+}
+
 type lobbyStore struct {
 	mu   sync.Mutex
 	rows map[string]listing
 }
 
+func (l listing) ownedByOther(owner string) bool {
+	return l.owner != "" && l.owner != owner
+}
+
 // write replaces a row with the whole listing a host broadcasts once per world start.
-func (s *lobbyStore) write(rowID, platform string, data map[string]any) {
+// It returns false when an unexpired row is already owned by another creator.
+func (s *lobbyStore) write(rowID, platform, owner, addr string, data map[string]any) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.rows == nil {
 		s.rows = map[string]listing{}
 	}
+	if old, had := s.rows[rowID]; had {
+		if time.Since(old.seen) > listingKeep {
+			delete(s.rows, rowID)
+		} else if old.ownedByOther(owner) {
+			return false
+		}
+	}
 	now := time.Now()
-	s.rows[rowID] = listing{data: data, platform: platform, seen: now, written: true, created: now}
+	s.rows[rowID] = listing{data: data, platform: platform, owner: owner, addr: addr, seen: now, written: true, created: now}
+	return true
 }
 
 // update merges a partial listing (update) or none at all (keepAlive) into a row and marks it
-// alive. It reports whether the row had ever been written.
-func (s *lobbyStore) update(rowID, platform string, data map[string]any) bool {
+// alive. It reports whether the row had ever been written and whether the caller was allowed.
+func (s *lobbyStore) update(rowID, platform, owner, addr string, data map[string]any) (written bool, allowed bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.rows == nil {
 		s.rows = map[string]listing{}
 	}
 	old, had := s.rows[rowID]
+	if had && time.Since(old.seen) > listingKeep {
+		delete(s.rows, rowID)
+		old = listing{}
+		had = false
+	}
+	if had && old.ownedByOther(owner) {
+		return false, false
+	}
 	merged := make(map[string]any, len(old.data)+len(data))
 	for k, v := range old.data {
 		merged[k] = v
@@ -104,12 +133,18 @@ func (s *lobbyStore) update(rowID, platform string, data map[string]any) bool {
 	if platform == "" {
 		platform = old.platform
 	}
+	if old.owner != "" {
+		owner = old.owner
+	}
+	if old.addr != "" {
+		addr = old.addr
+	}
 	created := old.created
 	if created.IsZero() {
 		created = time.Now()
 	}
-	s.rows[rowID] = listing{data: merged, platform: platform, seen: time.Now(), written: had && old.written, created: created}
-	return had && old.written
+	s.rows[rowID] = listing{data: merged, platform: platform, owner: owner, addr: addr, seen: time.Now(), written: had && old.written, created: created}
+	return had && old.written, true
 }
 
 // guidForHost returns the RakNet guid of the live listing a given Klei user is hosting.
@@ -139,22 +174,37 @@ func (s *lobbyStore) guidForHost(host string) string {
 	return ""
 }
 
-func (s *lobbyStore) drop(rowID string) {
+func (s *lobbyStore) drop(rowID, owner string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.rows, rowID)
+	if old, had := s.rows[rowID]; had {
+		if time.Since(old.seen) <= listingKeep && old.ownedByOther(owner) {
+			return false
+		}
+		delete(s.rows, rowID)
+	}
+	return true
 }
 
 // all returns the live listings, dropping expired ones on the way past. rowIDs, when not empty,
 // narrows to those rows — that is how the client asks for one server's details.
 func (s *lobbyStore) all(platform string, rowIDs []string) []map[string]any {
+	entries := s.allEntries(platform, rowIDs)
+	out := make([]map[string]any, len(entries))
+	for i, e := range entries {
+		out[i] = e.data
+	}
+	return out
+}
+
+func (s *lobbyStore) allEntries(platform string, rowIDs []string) []lobbyRow {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	want := map[string]bool{}
 	for _, id := range rowIDs {
 		want[id] = true
 	}
-	out := []map[string]any{}
+	out := []lobbyRow{}
 	for id, l := range s.rows {
 		if age := time.Since(l.seen); age > listingKeep {
 			delete(s.rows, id)
@@ -173,7 +223,7 @@ func (s *lobbyStore) all(platform string, rowIDs []string) []map[string]any {
 			row[k] = v
 		}
 		row["__rowId"] = id
-		out = append(out, row)
+		out = append(out, lobbyRow{data: row, addr: l.addr})
 	}
 	return out
 }
@@ -201,6 +251,9 @@ func (s *server) lobby(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[klei] lobby %s: token not one of ours (%d bytes)", logPath(r.URL.Path), len(tok))
 	}
 
+	owner := s.lobbyOwner(tok)
+	clientIP := requestClientAddr(in, r)
+
 	switch r.URL.Path {
 	case "/lobby/write", "/lobby/update", "/lobby/keepAlive":
 		if rowID == "" {
@@ -220,10 +273,16 @@ func (s *server) lobby(w http.ResponseWriter, r *http.Request) {
 		// write made and only mark it alive -- replacing it with what they carry would leave a
 		// row the browser cannot show.
 		written := true
+		allowed := true
 		if r.URL.Path == "/lobby/write" {
-			s.lobbies.write(rowID, platform, data)
+			allowed = s.lobbies.write(rowID, platform, owner, clientIP, data)
 		} else {
-			written = s.lobbies.update(rowID, platform, data)
+			written, allowed = s.lobbies.update(rowID, platform, owner, clientIP, data)
+		}
+		if !allowed {
+			log.Printf("[klei] lobby %s: forbidden for row=%s", logPath(r.URL.Path), who(rowID))
+			writeJSON(w, http.StatusForbidden, map[string]any{"Error": "true", "Code": "E_ACCESS_DENIED"})
+			return
 		}
 		keys := "" // a write's keys are in its listing line below
 		if r.URL.Path != "/lobby/write" {
@@ -258,23 +317,38 @@ func (s *server) lobby(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"__addr": callerAddr(r)})
 
 	case "/lobby/delete":
-		s.lobbies.drop(rowID)
+		if !s.lobbies.drop(rowID, owner) {
+			log.Printf("[klei] lobby delete: forbidden for game=%s row=%s", logGame(gameID), who(rowID))
+			writeJSON(w, http.StatusForbidden, map[string]any{"Error": "true", "Code": "E_ACCESS_DENIED"})
+			return
+		}
 		log.Printf("[klei] lobby delete: game=%s row=%s", logGame(gameID), who(rowID))
 		writeJSON(w, 200, map[string]any{"result": "OK", "region": region})
 
 	case "/lobby/read":
-		rows := s.lobbies.all(queryString(in, "platform"), queryRows(in))
+		entries := s.lobbies.allEntries(queryString(in, "platform"), queryRows(in))
 		reader := s.userForToken(tok)
-		kept := rows[:0]
-		for _, row := range rows {
+		readerNAT := queryNAT(in)
+		rows := make([]map[string]any, 0, len(entries))
+		for _, entry := range entries {
+			row := entry.data
 			if host := str(row["host"]); !s.versions.fits(reader, host) {
 				log.Printf("[klei] lobby read: row %s (host %s, version %s, v=%v) hidden from %s (version %s)",
 					who(str(row["__rowId"])), who(host), s.versions.get(host), row["v"], who(reader), s.versions.get(reader))
 				continue
 			}
-			kept = append(kept, row)
+			hostNAT := rowNAT(row)
+			hostAddr := str(row["__addr"])
+			if hostAddr == "" {
+				hostAddr = entry.addr
+			}
+			if !natCompatible(readerNAT, hostNAT) && !sameLAN(hostAddr, clientIP) {
+				log.Printf("[klei] lobby read: row %s hidden from %s due to NAT (%s x %s)",
+					who(str(row["__rowId"])), who(reader), readerNAT, hostNAT)
+				continue
+			}
+			rows = append(rows, row)
 		}
-		rows = kept
 		log.Printf("[klei] lobby read: game=%s reader=%s rows=%d", logGame(gameID), who(reader), len(rows))
 		writeJSON(w, 200, map[string]any{"GET": rows})
 
@@ -294,6 +368,167 @@ func callerAddr(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+func (s *server) lobbyOwner(tok string) string {
+	if tok == "" {
+		return ""
+	}
+	if u := s.userForToken(tok); u != "" {
+		return "user:" + u
+	}
+	return "tok:" + tok
+}
+
+func requestClientAddr(in map[string]any, r *http.Request) string {
+	if a := queryString(in, "__addr"); a != "" {
+		return a
+	}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		first := strings.TrimSpace(strings.Split(xff, ",")[0])
+		if first != "" {
+			return first
+		}
+	}
+	return callerAddr(r)
+}
+
+type natClass int
+
+const (
+	natUnknown natClass = iota
+	natOpen
+	natModerate
+	natStrict
+)
+
+func (n natClass) String() string {
+	switch n {
+	case natOpen:
+		return "open"
+	case natModerate:
+		return "moderate"
+	case natStrict:
+		return "strict"
+	default:
+		return "unknown"
+	}
+}
+
+func parseNATCode(n int) natClass {
+	// RakNet NATTypeDetectionResult values carried by DST's listing `nat` field:
+	// 0=NONE, 1=FULL_CONE, 2=ADDRESS_RESTRICTED, 3=PORT_RESTRICTED,
+	// 4=SYMMETRIC, 5=UNKNOWN, 6=DETECTION_IN_PROGRESS, 7=SUPPORTS_UPNP.
+	switch n {
+	case 0, 1, 7:
+		return natOpen
+	case 2, 3:
+		return natModerate
+	case 4:
+		return natStrict
+	default:
+		return natUnknown
+	}
+}
+
+func parseNAT(v any) natClass {
+	switch x := v.(type) {
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return parseNATCode(int(n))
+		}
+	case float64:
+		return parseNATCode(int(x))
+	case int:
+		return parseNATCode(x)
+	case int64:
+		return parseNATCode(int(x))
+	case string:
+		s := strings.ToLower(strings.TrimSpace(x))
+		if s == "" {
+			return natUnknown
+		}
+		if n, err := strconv.Atoi(s); err == nil {
+			return parseNATCode(n)
+		}
+		switch s {
+		case "open", "none", "full_cone", "fullcone", "upnp", "a", "type_a":
+			return natOpen
+		case "moderate", "address_restricted", "port_restricted", "restricted", "b", "type_b", "c", "type_c":
+			return natModerate
+		case "strict", "symmetric", "d", "type_d", "f", "type_f":
+			return natStrict
+		}
+	}
+	return natUnknown
+}
+
+func queryNAT(in map[string]any) natClass {
+	keys := []string{"nat", "natType", "nat_type"}
+	if q, ok := in["query"].(map[string]any); ok {
+		for _, k := range keys {
+			if v, exists := q[k]; exists {
+				if c := parseNAT(v); c != natUnknown {
+					return c
+				}
+			}
+		}
+	}
+	for _, k := range keys {
+		if v, exists := in[k]; exists {
+			if c := parseNAT(v); c != natUnknown {
+				return c
+			}
+		}
+	}
+	return natUnknown
+}
+
+func rowNAT(row map[string]any) natClass {
+	for _, k := range []string{"nat", "natType", "nat_type"} {
+		if v, exists := row[k]; exists {
+			if c := parseNAT(v); c != natUnknown {
+				return c
+			}
+		}
+	}
+	return natUnknown
+}
+
+// natCompatible refuses only pairs that reliably fail direct P2P traversal
+// (strict x strict and strict x moderate). Unknown NAT fails open.
+func natCompatible(a, b natClass) bool {
+	if a == natUnknown || b == natUnknown {
+		return true
+	}
+	if a == natStrict && (b == natStrict || b == natModerate) {
+		return false
+	}
+	if b == natStrict && (a == natStrict || a == natModerate) {
+		return false
+	}
+	return true
+}
+
+func sameLAN(hostAddr, readerAddr string) bool {
+	if hostAddr == "" || readerAddr == "" {
+		return false
+	}
+	ipA := net.ParseIP(hostAddr)
+	ipB := net.ParseIP(readerAddr)
+	if ipA == nil || ipB == nil {
+		return false
+	}
+	if ipA.Equal(ipB) {
+		return true
+	}
+	if ipA.IsPrivate() && ipB.IsPrivate() {
+		if v4a, v4b := ipA.To4(), ipB.To4(); v4a != nil && v4b != nil {
+			return v4a.Mask(net.CIDRMask(24, 32)).Equal(v4b.Mask(net.CIDRMask(24, 32)))
+		}
+		return ipA.Mask(net.CIDRMask(64, 128)).Equal(ipB.Mask(net.CIDRMask(64, 128)))
+	}
+	return false
 }
 
 // cdn serves lobby-v2-cdn.klei.com: the region list, and the pre-baked listing files the browser

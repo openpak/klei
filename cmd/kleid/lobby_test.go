@@ -257,7 +257,7 @@ func TestLobbyListingSurvivesTheHostsGaps(t *testing.T) {
 	if _, rows := cdnListing(t, s); len(rows) != 0 {
 		t.Fatalf("an expired host is still listed: %#v", rows)
 	}
-	lobbyPost(t, s, "/lobby/keepAlive", `{"__rowId":"`+a+`"}`)
+	lobbyPost(t, s, "/lobby/keepAlive", `{"__token":"t","__rowId":"`+a+`"}`)
 	if _, rows := cdnListing(t, s); rows[a]["name"] != "Host's World" || rows[a]["port"] != float64(10999) {
 		t.Fatalf("a keepAlive after expiry did not bring the whole listing back: %#v", rows)
 	}
@@ -269,7 +269,7 @@ func TestLobbyUnwrittenRowIsNotServed(t *testing.T) {
 	s := newServer(identityClient{}, "secret")
 	const a = "13285033608306768903"
 	lobbyPost(t, s, "/lobby/update", `{"__rowId":"`+a+`","data":"return { day=2 }","players":"return {  }","secondaries":{}}`)
-	lobbyPost(t, s, "/lobby/keepAlive", `{"__rowId":"`+a+`"}`)
+	lobbyPost(t, s, "/lobby/keepAlive", `{"__token":"t","__rowId":"`+a+`"}`)
 	if _, rows := cdnListing(t, s); len(rows) != 0 {
 		t.Fatalf("a row with no write was served: %#v", rows)
 	}
@@ -291,5 +291,134 @@ func TestLobbyWriteReplaces(t *testing.T) {
 	}
 	if row := rows[0].(map[string]any); row["name"] != "two" || row["stale"] != nil {
 		t.Errorf("second write gave %#v, want it to replace the first", row)
+	}
+}
+
+func lobbyPostStatus(t *testing.T, s *server, remote, path, body string) (int, map[string]any) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "https://lobby-v2-"+region+".klei.com"+path, strings.NewReader(body))
+	if remote != "" {
+		req.RemoteAddr = remote
+	}
+	s.route(rec, req)
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("%s answered unparseable JSON %q: %v", path, rec.Body.String(), err)
+	}
+	return rec.Code, out
+}
+
+func TestLobbyOwnerBindingRejectsNonOwners(t *testing.T) {
+	s := newServer(identityClient{}, "secret")
+	ownerTok := s.mintToken("KU_owner001")
+	otherTok := s.mintToken("KU_other002")
+
+	code, _ := lobbyPostStatus(t, s, "198.51.100.10:1000", "/lobby/write",
+		`{"__token":"`+ownerTok+`","__rowId":"row-owned","platform":"Switch","name":"Owner World","connected":1}`)
+	if code != http.StatusOK {
+		t.Fatalf("owner write status = %d, want 200", code)
+	}
+
+	// Read response must never leak the creator's token.
+	_, readOut := lobbyPostStatus(t, s, "203.0.113.20:2000", "/lobby/read", `{}`)
+	rows := rowsOf(t, readOut)
+	if len(rows) != 1 {
+		t.Fatalf("read returned %d rows, want 1", len(rows))
+	}
+	rawRead, _ := json.Marshal(rows[0])
+	if strings.Contains(string(rawRead), ownerTok) || strings.Contains(string(rawRead), "owner") {
+		t.Fatalf("read leaked owner token or metadata: %s", rawRead)
+	}
+
+	// Non-owner and anonymous mutations must be rejected with 403 Forbidden.
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{"other delete", "/lobby/delete", `{"__token":"` + otherTok + `","__rowId":"row-owned"}`},
+		{"anon delete", "/lobby/delete", `{"__rowId":"row-owned"}`},
+		{"other write", "/lobby/write", `{"__token":"` + otherTok + `","__rowId":"row-owned","name":"Hijacked"}`},
+		{"anon write", "/lobby/write", `{"__rowId":"row-owned","name":"Hijacked"}`},
+		{"other update", "/lobby/update", `{"__token":"` + otherTok + `","__rowId":"row-owned","name":"Hijacked"}`},
+		{"anon update", "/lobby/update", `{"__rowId":"row-owned","name":"Hijacked"}`},
+		{"other keepAlive", "/lobby/keepAlive", `{"__token":"` + otherTok + `","__rowId":"row-owned"}`},
+	} {
+		code, _ := lobbyPostStatus(t, s, "203.0.113.20:2000", tc.path, tc.body)
+		if code != http.StatusForbidden {
+			t.Errorf("%s status = %d, want 403", tc.name, code)
+		}
+	}
+
+	// Original listing must remain untouched.
+	rows = rowsOf(t, lobbyPost(t, s, "/lobby/read", `{}`))
+	if len(rows) != 1 || rows[0].(map[string]any)["name"] != "Owner World" {
+		t.Fatalf("listing changed after rejected calls: %#v", rows)
+	}
+
+	// Owner can update, overwrite, and delete.
+	if code, _ := lobbyPostStatus(t, s, "198.51.100.10:1000", "/lobby/update",
+		`{"__token":"`+ownerTok+`","__rowId":"row-owned","connected":2}`); code != http.StatusOK {
+		t.Fatalf("owner update status = %d, want 200", code)
+	}
+	if code, _ := lobbyPostStatus(t, s, "198.51.100.10:1000", "/lobby/write",
+		`{"__token":"`+ownerTok+`","__rowId":"row-owned","platform":"Switch","name":"Owner World 2"}`); code != http.StatusOK {
+		t.Fatalf("owner rewrite status = %d, want 200", code)
+	}
+	if code, _ := lobbyPostStatus(t, s, "198.51.100.10:1000", "/lobby/delete",
+		`{"__token":"`+ownerTok+`","__rowId":"row-owned"}`); code != http.StatusOK {
+		t.Fatalf("owner delete status = %d, want 200", code)
+	}
+	if rows := rowsOf(t, lobbyPost(t, s, "/lobby/read", `{}`)); len(rows) != 0 {
+		t.Fatalf("rows left after owner delete: %#v", rows)
+	}
+}
+
+func TestLobbyReadNATFiltering(t *testing.T) {
+	s := newServer(identityClient{}, "secret")
+	lobbyPostStatus(t, s, "198.51.100.1:1000", "/lobby/write", `{"__rowId":"open","name":"Open","nat":1}`)
+	lobbyPostStatus(t, s, "198.51.100.2:1000", "/lobby/write", `{"__rowId":"mod","name":"Moderate","nat":3}`)
+	lobbyPostStatus(t, s, "198.51.100.3:1000", "/lobby/write", `{"__rowId":"strict","name":"Strict","nat":4}`)
+	lobbyPostStatus(t, s, "198.51.100.4:1000", "/lobby/write", `{"__rowId":"unknown","name":"Unknown","nat":5}`)
+
+	rowIDs := func(remote, body string) map[string]bool {
+		_, out := lobbyPostStatus(t, s, remote, "/lobby/read", body)
+		got := map[string]bool{}
+		for _, r := range rowsOf(t, out) {
+			got[r.(map[string]any)["__rowId"].(string)] = true
+		}
+		return got
+	}
+
+	// Absent or unknown reader NAT fails open and sees all 4 lobbies.
+	if got := rowIDs("203.0.113.50:2000", `{}`); len(got) != 4 {
+		t.Errorf("absent reader NAT saw %v, want all 4", got)
+	}
+	if got := rowIDs("203.0.113.50:2000", `{"query":{"nat":5}}`); len(got) != 4 {
+		t.Errorf("unknown reader NAT saw %v, want all 4", got)
+	}
+
+	// Strict reader on a remote IP refuses strict and moderate hosts, keeps open and unknown.
+	got := rowIDs("203.0.113.50:2000", `{"query":{"nat":4}}`)
+	if !got["open"] || !got["unknown"] || got["mod"] || got["strict"] {
+		t.Errorf("remote strict reader saw %v, want only open and unknown", got)
+	}
+
+	// Moderate reader on a remote IP refuses strict hosts, keeps open, moderate, and unknown.
+	got = rowIDs("203.0.113.50:2000", `{"nat":"moderate"}`)
+	if !got["open"] || !got["mod"] || !got["unknown"] || got["strict"] {
+		t.Errorf("remote moderate reader saw %v, want open, mod, unknown", got)
+	}
+
+	// Open reader sees all 4 lobbies.
+	if got := rowIDs("203.0.113.50:2000", `{"nat":"open"}`); len(got) != 4 {
+		t.Errorf("open reader saw %v, want all 4", got)
+	}
+
+	// Same-LAN exception: strict reader sharing the strict host's IP sees that strict host.
+	got = rowIDs("198.51.100.3:2000", `{"query":{"nat":4}}`)
+	if !got["strict"] || !got["open"] || !got["unknown"] || got["mod"] {
+		t.Errorf("same-LAN strict reader saw %v, want strict, open, unknown (not remote mod)", got)
 	}
 }

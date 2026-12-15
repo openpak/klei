@@ -53,8 +53,8 @@ func TestEraseRemovesOnlyThatAccount(t *testing.T) {
 	s.names.set(kuA, "a")
 	s.names.set(kuB, "b")
 	s.versions.set(kuA, "1")
-	s.lobbies.write("row1", "switch", map[string]any{"players": `{netid="` + kuA + `"}`})
-	s.lobbies.write("row2", "switch", map[string]any{"players": `{netid="` + kuB + `"}`})
+	s.lobbies.write("row1", "switch", "", "", map[string]any{"players": `{netid="` + kuA + `"}`})
+	s.lobbies.write("row2", "switch", "", "", map[string]any{"players": `{netid="` + kuB + `"}`})
 
 	n, err := s.Erase(context.Background(), acctA)
 	if err != nil || n != 3 {

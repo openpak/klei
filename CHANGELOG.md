@@ -1,5 +1,10 @@
 # Changelog — klei
 
+## v0.10.2 — 2026-12-15
+
+- Bind each lobby `__rowId` to its creator identity/token (without exposing it in read responses) and return `403 Forbidden` for non-owner `/lobby/write`, `/lobby/update`, `/lobby/keepAlive`, and `/lobby/delete` requests.
+- Add NAT compatibility filtering on `/lobby/read` when client NAT info is supplied, refusing remote strict×strict and strict×moderate pairings while allowing same-LAN peers and failing open on unknown or absent NAT types.
+
 ## v0.10.1 — 2026-12-14
 
 - Handle termination during service restarts. Allow active requests up to six seconds to finish. Long-lived connections can close at the deadline.
