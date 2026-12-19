@@ -267,7 +267,7 @@ func (s *server) lobby(w http.ResponseWriter, r *http.Request) {
 				data[k] = v
 			}
 		}
-		platform, _ := in["platform"].(string)
+		platform := parsePlatform(in["platform"])
 		// write is the whole listing, once per world start, and replaces the row. update is a
 		// partial listing (day, players) and keepAlive is none; both merge into the row the
 		// write made and only mark it alive -- replacing it with what they carry would leave a
@@ -380,6 +380,47 @@ func (s *server) lobbyOwner(tok string) string {
 	return "tok:" + tok
 }
 
+func parsePlatform(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return platformName(int(n))
+		}
+	case float64:
+		return platformName(int(x))
+	case int:
+		return platformName(x)
+	case int64:
+		return platformName(int(x))
+	}
+	return ""
+}
+
+// platformName maps Klei's numeric platform bitmask to the CDN platform name.
+// Switch hosts broadcast platform=32 (1<<5); keep other numeric platforms unfiltered.
+func platformName(n int) string {
+	if n == 32 {
+		return "Switch"
+	}
+	return ""
+}
+
+// podmanBridgeNet is Podman's default container network (10.89.0.0/16). When kleid sits behind
+// Traefik's TCP passthrough without X-Forwarded-For, RemoteAddr is always Traefik's pod IP on
+// this bridge; treating it as a client IP would make sameLAN return true for every remote player
+// and silently bypass NAT filtering.
+var podmanBridgeNet = func() *net.IPNet {
+	_, n, _ := net.ParseCIDR("10.89.0.0/16")
+	return n
+}()
+
+func isProxyAddr(addr string) bool {
+	ip := net.ParseIP(addr)
+	return ip != nil && podmanBridgeNet.Contains(ip)
+}
+
 func requestClientAddr(in map[string]any, r *http.Request) string {
 	if a := queryString(in, "__addr"); a != "" {
 		return a
@@ -390,7 +431,11 @@ func requestClientAddr(in map[string]any, r *http.Request) string {
 			return first
 		}
 	}
-	return callerAddr(r)
+	addr := callerAddr(r)
+	if isProxyAddr(addr) {
+		return ""
+	}
+	return addr
 }
 
 type natClass int

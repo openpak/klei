@@ -16,9 +16,13 @@ type fakeLinks map[string][]string
 
 func (f fakeLinks) SwitchSubjects(_ context.Context, a string) ([]string, error) { return f[a], nil }
 
-// eraseBaas on the in-memory backing mirrors the SQL: drop the map rows and scrub the clock.
+// eraseBaas on the in-memory backing mirrors the SQL: drop the map rows, keyvalues and scrub all clocks.
 func (b *memBacking) eraseBaas(_ context.Context, baas []string) (int, error) {
 	n := 0
+	kus := map[string]bool{}
+	for _, x := range baas {
+		kus[kuid(x)] = true
+	}
 	for k, v := range b.m {
 		for _, x := range baas {
 			if v == x {
@@ -27,8 +31,22 @@ func (b *memBacking) eraseBaas(_ context.Context, baas []string) (int, error) {
 			}
 		}
 	}
+	for k := range b.kv {
+		if kus[k.ku] {
+			delete(b.kv, k)
+			n++
+		}
+	}
 	if out, removed, ok := scrubClock(b.clock, baas); ok {
 		b.clock, n = out, n+removed
+	}
+	for m, raw := range b.clocks {
+		if m == sessionMetric {
+			continue
+		}
+		if out, removed, ok := scrubClock(raw, baas); ok {
+			b.clocks[m], n = out, n+removed
+		}
 	}
 	return n, nil
 }
@@ -53,12 +71,24 @@ func TestEraseRemovesOnlyThatAccount(t *testing.T) {
 	s.names.set(kuA, "a")
 	s.names.set(kuB, "b")
 	s.versions.set(kuA, "1")
+	s.kv.set(kuA, "SKILLTREE", "wilson", "v1")
+	s.kv.set(kuB, "SKILLTREE", "wilson", "v2")
+	s.inv = &rewardsInventory{by: map[string]invEntry{kuA: {account: acctA, balance: 10}, kuB: {account: acctB, balance: 20}}}
 	s.lobbies.write("row1", "switch", "", "", map[string]any{"players": `{netid="` + kuA + `"}`})
 	s.lobbies.write("row2", "switch", "", "", map[string]any{"players": `{netid="` + kuB + `"}`})
 
 	n, err := s.Erase(context.Background(), acctA)
-	if err != nil || n != 3 {
+	if err != nil || n != 4 {
 		t.Fatalf("erase: %d %v", n, err)
+	}
+	if len(s.kv.getMulti(kuA, []kvGetReq{{Event: "SKILLTREE"}})) != 0 || len(s.kv.getMulti(kuB, []kvGetReq{{Event: "SKILLTREE"}})) != 1 {
+		t.Fatal("keyvalues not scrubbed correctly")
+	}
+	if _, ok := s.inv.by[kuA]; ok {
+		t.Fatal("rewards inventory cache not evicted for erased player")
+	}
+	if _, ok := s.inv.by[kuB]; !ok {
+		t.Fatal("rewards inventory cache evicted for other player")
 	}
 	if _, ok := disk.m[kuA]; ok || disk.m[kuB] != "baasB" {
 		t.Fatalf("map: %v", disk.m)

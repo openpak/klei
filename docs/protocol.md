@@ -9,7 +9,8 @@
 > current handoff for builds and testing; old results do not establish Harbor parity.
 
 Recovered 2026-09-27 from Don't Starve Together for Switch — `010090100E334000`, update v1.29.0,
-build `DontStarveTogether/740510032` — two ways:
+build `DontStarveTogether/740510032` — and re-verified 2026-12-19 against update **v1.31.0**
+(patch `v2162688` / `0x00210000`) two ways:
 
 - a **live run** on Ryujinx with `RYU_SSL_TRACE=1`, which gives the hostnames, paths and the
   first 100 bytes of every request and reply;
@@ -31,8 +32,9 @@ into. Its URL table *(nso 0x1fa800–0x1faa10)* is:
 | `lobby-v2-cdn.klei.com` | region list and the pre-baked server listings | **served** |
 | `lobby-v2-<region>.klei.com` | the live server browser (`/lobby/*`) | **served** |
 | `lobby-v2.klei.com` | the region-less lobby name | not served; not yet observed in a run |
-| `galette.klei.com`, `cdn-galette.klei.com` | content / patch delivery | left on real Klei — it works, and it serves the game's own data |
-| `items.kleientertainment.com` | skins and inventory | not served |
+| `galette.klei.com`, `cdn-galette.klei.com` | content / patch delivery | left on real Klei (`never`) — serves the game's own data |
+| `motd.klei.com`, `klei-motd.klei.com` | main-menu news & MOTD assets (`klei-motd` added in v1.31.0) | left on real Klei (`never`) — unauthenticated public news |
+| `items.kleientertainment.com` | skins, Shop, inventory, and progression key-values | **served** (when `KLEI_ITEMS=rewards` or `probe`) |
 | `clientservice.kleientertainment.com`, `*.gsm.events.klei.ca`, `crashes.klei.ca` | analytics and crash reports | not served, deliberately |
 
 Gameplay is **not** on this list: once a player picks a server the game connects to the host
@@ -72,6 +74,7 @@ So:
  "Token": "<opaque>",            // echoed back to the other tiers
  "UserID": "KU_xxxxxxxx",        // "KU_" + 8 of [A-Za-z0-9_-]
  "Username": "<display name>",
+ "HasPlatformMembership": true,  // required by v1.31.0 playeraccount.lua (nso 0x238b44)
  "AnalyticsJWT": "",
  "AuthProviderEnv": "prod"}
 
@@ -79,10 +82,13 @@ So:
 {"Error": "true", "ErrorCode": "E_INVALID_CLIENT_TOKEN"}
 ```
 
-The success handler reads `Token`, `UserID`, `Username`, `AnalyticsJWT` and `AuthProviderEnv`,
-each as a string, each optional *(nso 0x21dbcc–0x21dd10, through the string-field helper at
-0x21e530 which returns empty for a missing key)*. `INVALID_CLIENT_TOKEN` *(0x21dbbc)* is the
-code it recognises for a refused token.
+The success handler reads `Token`, `UserID`, `Username`, `AnalyticsJWT`, `HasPlatformMembership`,
+and `AuthProviderEnv`. Starting in **v1.31.0**, `scripts/playeraccount.lua` gates online joining
+(`serverlistingscreen.lua`) and online hosting (`servercreationscreen.lua`) on
+`ThePlayerAccount:CanJoinOnlineSessions()`, which requires `HasPlatformMembership` to parse as
+`"true"` (or JSON boolean `true`, `v1.31.0 main.nso 0x238b40–0x238b98`); omitting it triggers the
+platform membership upsell and blocks every online session. `INVALID_CLIENT_TOKEN` *(0x21dbbc)* is
+the code it recognises for a refused token.
 
 Error codes the binary carries: `E_INVALID_INPUT`, `E_UNAUTHORIZED`, `E_DB_FAIL`, `E_NOT_IN_DB`,
 `E_NO_ID`, `E_NO_NAME`, `E_NO_PORT`, `E_NO_ROWID`, `E_NO_GAMEID`, `E_NO_PLATFORMID`,
@@ -278,10 +284,8 @@ Three things this settles:
 - **A Switch joiner probably never needs one.** `steamid` is the console's netid and `session` is
   a NEX session id — the pair a Switch client would use to punch through to `port` rather than
   dialling an address. That puts the NEX half (game server **251BB200**) on the join path.
-- **`platform` is the integer 32**, so `kleid`'s `in["platform"].(string)` fails and it stores
-  `""`. That disables the platform filter, which is the only reason the row survives a read.
-  Do not "fix" the assert without mapping `32 ↔ Switch`, or every Switch row starts being
-  filtered out of `<region>-Switch.json.gz`.
+- **`platform` is the integer 32** (`1<<5`), which `kleid` maps to `"Switch"` for platform filtering
+  without mutating the listing payload returned to clients.
 
 ## 4. The item server, seen but not served
 
@@ -327,8 +331,12 @@ item server" and skipped. The body is cached on the console under a hash of its 
 `POST /clientitems/DST/DailyGift` (`DoDailyGift_Complete` 0x181574). Reply `{"Error": false, "GiftReceived": false}`; `GiftReceived: true` with an `ItemType` string
 hands the player that item.
 
-`POST /gameevents/DontStarveTogether/KeyValuesGetMulti` (`ProcessStorageData` ~0x182880). Reply `{"Events": [{"Event": "COOKBOOK", "Revision": n, "KeyValues": {...}}, ...]}`;
-`Unchanged: true` per event keeps the local copy. An `Error` that is a string is logged and ends processing. An empty `Events` starts the player empty.
+`POST /gameevents/DontStarveTogether/KeyValuesGetMulti` (`ProcessStorageData`, v1.31.0 nso `0x1927a0–0x192940`).
+Request: `{"Token": "...", "Events": [{"Event": "COOKBOOK", "Revision": 0}, ...]}`.
+Reply: `{"Events": {"COOKBOOK": {"Revision": 1, "KeyValues": {"k": "v"}}, "SKILLTREE": {"Unchanged": true}}}` — **`Events` is a JSON object map keyed by event name**, not an array, and **`Error` must be omitted on success** (any `"Error"` member triggers `"ProcessStorageData error in json:"`).
+`POST /gameevents/DontStarveTogether/KeyValuesSet` (v1.31.0 nso `0x195398`) sends `{"Token", "Event", "Key", "Value"}` and expects HTTP 200 `{}`.
+`POST /gameevents/DontStarveTogether/KeyValuesSetMulti` (v1.31.0 nso `0x195a80–0x196380`) sends `{"Token", "Events": {"COOKBOOK": {"k": "v"}, ...}}` and reads `{"FailedEvents": []}`.
+`kleid` persists all player progression events (`COOKBOOK`, `PLANTREGISTRY`, `SKILLTREE`, `SCRAPBOOK0..15`, `GENERIC_KV`) in Postgres (`klei_keyvalues`) and erases them on account deletion.
 
 `POST /iap/DST/GetPricingInfo` (`ProcessPricingData` 0x17f9d4). Reply `{"Error": false, "Unchanged": false, "PricingHash": <number>, "IAPDefs": [ ... ]}`. `IAPDefs` must be
 a **non-empty** array ("Missing IAPDefs" otherwise); each def needs `ItemType` (string) and either `KleiCurrency` (string) with `KleiCurrencyCost` (number), or `NxItemId`
@@ -380,9 +388,7 @@ earned, not sold), `deliverable` when the skin's build `anim/dynamic/<name>.zip`
 rarity inside: 80 or 200 points), so both shops are one catalogue and one ledger.
 - `GetPricingInfo`: one `IAPDefs` entry per pack on sale in Rewards (`ItemType` the pack key, `KleiCurrency` "BOLTS", `KleiCurrencyCost` the points price), plus the `openpak_none` placeholder. The Switch client filters this list before displaying it.
 - `GetAllItems` adds `CurrencyMap: {"BOLTS": <points>}` (nso 0x18bbcc): the game's "bolts" counter is the player's Rewards points.
-- `PurchaseWithCurrency` (body `ItemType`, `TransID`, `ExpectedPrice`, `ClientToken`; nso 0x266430, reply read at 0x173090): kleid calls Rewards `POST /internal/v1/adapter/redeem` and answers `{"Error": false, "NewCurrency": <points left>}`;
-  not enough points is `{"Error": true, "ErrorCode": "E_BALANCE_MISMATCH"}`, a changed price or an unsellable pack `E_PRICE_MISMATCH`. A retried `TransID` is charged once. The purchase drops the player's cached inventory, so
-  `GetAllItems` lists the pack's items at once; a pack is not kept as an item.
+- `PurchaseWithCurrency` (request built at v1.31.0 nso `0x281b70–0x281c88`: `{"ItemType", "TransID", "ClientToken", "ExpectedPrice": {"Name": "BOLTS", "Amount": <int>}}`; reply read by `OnItemServerPurchaseCompleted` at `0x282050–0x282510`): kleid calls Rewards `POST /internal/v1/adapter/redeem` and answers `{"Error": false, "Message": "Purchase Completed", "Items": [{"ItemID": <num>, "ItemType": "<key>"}, ...], "NewCurrency": <points left>}`. Both `"Error": false` and `"Message": "Purchase Completed"` are required for the client's `success` flag, and `"Items"` delivers the expanded pack items immediately to local inventory and the unboxing popup. Wrong currency returns `E_CURRENCY_MISMATCH`, insufficient points `E_BALANCE_MISMATCH`, and a changed price or unsellable pack `E_PRICE_MISMATCH`. A retried `TransID` is charged once, and the purchase drops the player's cached inventory.
 - Real money stays out: `PurchaseCreateAndComplete` and the eShop consumable list answer "nothing", `Barter*` and the rest are unanswered.
 
 **Client verification.** In DST 1.29.0 on Harbor, the native Shop displayed the linked Rewards balance under **Bolts of Cloth** and listed cosmetic chests at their Rewards prices. Opening the Shop again called `PurchaseCreateAndComplete` and `GetShopEpoch` without fetching the balance. **Log Out** followed by **Play!** repeated both `GetPricingInfo` and `GetAllItems`. This check covered display and refresh only. It did not exercise a live `PurchaseWithCurrency` transaction.
@@ -404,6 +410,8 @@ Rewards 0.27.0 enforces `requires` on every redeem (website, console shops, this
 Not sold, as in the game: drops (`Tick`), weaving with spools (`Swap`, `Barter*`), mystery boxes, event, loyalty and achievement items, and the starting defaults.
 Those calls are not answered (404) and the defaults need nothing from a server; items earned through OpenPak missions are granted in Rewards (origin `event`/`earned`,
 draft, never activatable for event items) and listed in `GetAllItems` like any owned item.
+
+**v1.31.0 catalog update (2026-12-19, card #626).** Update v1.31.0 adds 15 paid chests (`481 → 496` active chests with art; `487 → 502` total item packs in `dst-packs.json`) and 6 base character skins (`431 → 437`, 436 deliverable). Restricted-character `requires` rules (`wanda_none`, `wormwood_none`, `wortox_none`, `wurt_none`) apply to the new Wanda/Wormwood/Pirate bundles as before.
 
 ## 5. What is still unknown
 

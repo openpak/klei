@@ -51,6 +51,7 @@ func main() {
 	ctx := listeners.ctx
 	rw := emit.FromEnv("klei")
 	sess := emit.NewSessions(rw, sessionMetric, 0)
+	s.milestones = newDSTRewardsTracker(rw, 0)
 	s.startStore(ctx, os.Getenv("KLEI_DATABASE_URL"), sess)
 	s.runSessions(ctx, sess, 20*time.Second)
 	if s.inv != nil && itemsMode() == "rewards" {
@@ -78,16 +79,18 @@ func main() {
 }
 
 type server struct {
-	ids      identityClient
-	secret   []byte
-	names    nameStore
-	versions versionStore
-	lobbies  lobbyStore
-	baas     baasStore
-	inv      *rewardsInventory // the players' DST cosmetics from Rewards; nil without REWARDS_EVENTS_URL/KEY
-	clock    clockSaver
-	links    switchLinks  // account core, read-only (erasure); nil when not configured
-	eraser   eraseBacking // Postgres side of erasure; nil without a database
+	ids        identityClient
+	secret     []byte
+	names      nameStore
+	versions   versionStore
+	lobbies    lobbyStore
+	baas       baasStore
+	kv         kvStore
+	inv        *rewardsInventory // the players' DST cosmetics from Rewards; nil without REWARDS_EVENTS_URL/KEY
+	clock      clockSaver
+	milestones *dstRewardsTracker
+	links      switchLinks  // account core, read-only (erasure); nil when not configured
+	eraser     eraseBacking // Postgres side of erasure; nil without a database
 }
 
 // route dispatches on path first and hostname second. The three tiers arrive on one port behind

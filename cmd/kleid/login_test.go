@@ -45,6 +45,9 @@ func TestLoginViaSwitchSuccess(t *testing.T) {
 	if err, ok := out["Error"].(bool); !ok || err {
 		t.Fatalf("Error must be the JSON boolean false, got %#v", out["Error"])
 	}
+	if mem, ok := out["HasPlatformMembership"].(bool); !ok || !mem {
+		t.Fatalf("HasPlatformMembership must be true for v1.31.0 online play, got %#v", out["HasPlatformMembership"])
+	}
 	id, _ := out["UserID"].(string)
 	if !strings.HasPrefix(id, "KU_") || len(id) != len("KU_")+8 {
 		t.Errorf("UserID %q is not a KU_ + 8 character id", id)

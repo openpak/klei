@@ -42,13 +42,46 @@ func itemID(itemType string) int64 {
 	return 1_000_000 + int64(h.Sum32()%1_000_000_000)
 }
 
-// inventoryReply is GetAllItems' answer: Error false and the full list (Unchanged false, so the client always
-// reads the list). Item entries carry ItemID (number) and ItemType (string); both are required by the client.
-func inventoryReply(user string, types []string, points *int64) map[string]any {
+// expectedPrice decodes PurchaseWithCurrency's ExpectedPrice field. The Switch client builds
+// {"Name": "BOLTS", "Amount": 200} (v1.31.0 main.nso 0x281c10-0x281c88); bare integers are also
+// accepted so older test fixtures keep working.
+type expectedPrice struct {
+	Name   string
+	Amount *int
+}
+
+func (p *expectedPrice) UnmarshalJSON(b []byte) error {
+	var n int
+	if err := json.Unmarshal(b, &n); err == nil {
+		p.Name = "BOLTS"
+		p.Amount = &n
+		return nil
+	}
+	var obj struct {
+		Name   string `json:"Name"`
+		Amount *int   `json:"Amount"`
+	}
+	if err := json.Unmarshal(b, &obj); err != nil {
+		return err
+	}
+	p.Name = obj.Name
+	p.Amount = obj.Amount
+	return nil
+}
+
+// itemEntries renders item type keys in the shape the Switch client expects (numeric ItemID, string ItemType).
+func itemEntries(types []string) []map[string]any {
 	items := make([]map[string]any, 0, len(types))
 	for _, t := range types {
 		items = append(items, map[string]any{"ItemID": itemID(t), "ItemType": t})
 	}
+	return items
+}
+
+// inventoryReply is GetAllItems' answer: Error false and the full list (Unchanged false, so the client always
+// reads the list). Item entries carry ItemID (number) and ItemType (string); both are required by the client.
+func inventoryReply(user string, types []string, points *int64) map[string]any {
+	items := itemEntries(types)
 	// UserID is the Klei user id the login returned. The inventory processor (nso 0x188b04, the branch at 0x188d50)
 	// compares it with the signed-in user's id and rejects the whole list on a mismatch or a missing id; that is
 	// what made the skins screen say "failed to download your item collection" with an otherwise valid reply.
@@ -87,8 +120,11 @@ func (s *server) items(w http.ResponseWriter, r *http.Request) bool {
 	}
 	switch r.URL.Path {
 	case "/iap/DST/PurchaseWithCurrency":
-		// Buying a pack in the Shop with points. Body: ItemType, TransID, ExpectedPrice, ClientToken (nso 0x266430). Reply: Error false and the
-		// new balance, or Error true with the game's code (nso 0x173090). Only in rewards mode; real money never reaches here.
+		// Buying a pack in the Shop with points. Request body (v1.31.0 main.nso 0x281b70-0x281c88):
+		// {"ItemType":"pack_...","TransID":"...","ClientToken":"...","ExpectedPrice":{"Name":"BOLTS","Amount":200}}.
+		// Reply read by OnItemServerPurchaseCompleted (0x282050-0x282510): Error must be boolean false,
+		// Message must equal "Purchase Completed" for success=true, and Items carries the expanded
+		// [{ItemID, ItemType}] entries so the client grants and displays them immediately.
 		if itemsMode() != "rewards" || s.inv == nil {
 			return false
 		}
@@ -96,22 +132,34 @@ func (s *server) items(w http.ResponseWriter, r *http.Request) bool {
 			ItemType      string
 			TransID       string
 			ClientToken   string
-			ExpectedPrice *int
+			ExpectedPrice expectedPrice
 		}
 		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<16))
-		json.Unmarshal(raw, &in)
+		if err := json.Unmarshal(raw, &in); err != nil {
+			writeJSON(w, 200, map[string]any{"Error": true, "ErrorCode": "E_INVALID_INPUT"})
+			return true
+		}
+		if in.ExpectedPrice.Name != "" && in.ExpectedPrice.Name != "BOLTS" {
+			writeJSON(w, 200, map[string]any{"Error": true, "ErrorCode": "E_CURRENCY_MISMATCH"})
+			return true
+		}
 		ku := s.userForToken(in.ClientToken)
 		baas := s.baas.get(ku)
 		if ku == "" || baas == "" || in.ItemType == "" {
 			writeJSON(w, 200, map[string]any{"Error": true, "ErrorCode": "E_PRICE_MISMATCH"})
 			return true
 		}
-		bal, code := s.inv.purchase(r.Context(), ku, baas, in.ItemType, in.TransID, in.ExpectedPrice)
+		bal, code := s.inv.purchase(r.Context(), ku, baas, in.ItemType, in.TransID, in.ExpectedPrice.Amount)
 		if code != "" {
 			writeJSON(w, 200, map[string]any{"Error": true, "ErrorCode": code})
 			return true
 		}
-		writeJSON(w, 200, map[string]any{"Error": false, "NewCurrency": bal})
+		writeJSON(w, 200, map[string]any{
+			"Error":       false,
+			"Message":     "Purchase Completed",
+			"Items":       itemEntries(expand([]string{in.ItemType})),
+			"NewCurrency": bal,
+		})
 		return true
 	case "/iap/DST/PurchaseCreateAndComplete":
 		// Asked at every start ("[NX Store] Checking for unconsumed purchases..."): "settle the eShop purchases I have not
@@ -137,8 +185,58 @@ func (s *server) items(w http.ResponseWriter, r *http.Request) bool {
 		writeJSON(w, 200, map[string]any{"Error": false, "GiftReceived": false})
 		return true
 	case "/gameevents/DontStarveTogether/KeyValuesGetMulti":
-		// Nothing stored: the client reads Events (each with Revision and KeyValues) and starts empty.
-		writeJSON(w, 200, map[string]any{"Events": []any{}})
+		// Cloud-synced player progression (COOKBOOK, PLANTREGISTRY, SKILLTREE, SCRAPBOOK0..15, GENERIC_KV).
+		// ProcessStorageData (v1.31.0 main.nso 0x1927a0-0x192940) reads Events as a JSON object keyed by
+		// event name and logs an error if an "Error" member is present, so omit Error on success.
+		var in struct {
+			Token  string     `json:"Token"`
+			Events []kvGetReq `json:"Events"`
+		}
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<18))
+		_ = json.Unmarshal(raw, &in)
+		ku := s.userForToken(in.Token)
+		writeJSON(w, 200, map[string]any{"Events": s.kv.getMulti(ku, in.Events)})
+		return true
+	case "/gameevents/DontStarveTogether/KeyValuesSet":
+		var in struct {
+			Token string `json:"Token"`
+			Event string `json:"Event"`
+			Key   string `json:"Key"`
+			Value string `json:"Value"`
+		}
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<18))
+		if err := json.Unmarshal(raw, &in); err != nil {
+			writeJSON(w, 400, map[string]any{"Error": "E_INVALID_INPUT"})
+			return true
+		}
+		ku := s.userForToken(in.Token)
+		if ku == "" {
+			writeJSON(w, 401, map[string]any{"Error": "E_INVALID_CLIENT_TOKEN"})
+			return true
+		}
+		if !s.kv.set(ku, in.Event, in.Key, in.Value) {
+			writeJSON(w, 400, map[string]any{"Error": "E_INVALID_INPUT"})
+			return true
+		}
+		writeJSON(w, 200, map[string]any{})
+		return true
+	case "/gameevents/DontStarveTogether/KeyValuesSetMulti":
+		var in struct {
+			Token  string                       `json:"Token"`
+			Events map[string]map[string]string `json:"Events"`
+		}
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err := json.Unmarshal(raw, &in); err != nil {
+			writeJSON(w, 400, map[string]any{"Error": "E_INVALID_INPUT"})
+			return true
+		}
+		ku := s.userForToken(in.Token)
+		if ku == "" {
+			writeJSON(w, 401, map[string]any{"Error": "E_INVALID_CLIENT_TOKEN"})
+			return true
+		}
+		failed := s.kv.setMulti(ku, in.Events)
+		writeJSON(w, 200, map[string]any{"FailedEvents": failed})
 		return true
 	case "/iap/DST/GetPricingInfo":
 		if os.Getenv("KLEI_ITEMS_PRICING") != "on" {

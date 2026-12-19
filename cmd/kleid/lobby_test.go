@@ -421,4 +421,26 @@ func TestLobbyReadNATFiltering(t *testing.T) {
 	if !got["strict"] || !got["open"] || !got["unknown"] || got["mod"] {
 		t.Errorf("same-LAN strict reader saw %v, want strict, open, unknown (not remote mod)", got)
 	}
+
+	// Podman internal proxy IP (10.89.x.x) without X-Forwarded-For must NOT falsely trigger sameLAN.
+	sProxy := newServer(identityClient{}, "secret")
+	lobbyPostStatus(t, sProxy, "10.89.2.10:1000", "/lobby/write", `{"__rowId":"strict-behind-proxy","name":"Strict","nat":4}`)
+	_, outProxy := lobbyPostStatus(t, sProxy, "10.89.2.10:2000", "/lobby/read", `{"query":{"nat":4}}`)
+	if len(rowsOf(t, outProxy)) != 0 {
+		t.Fatalf("proxy RemoteAddr falsely triggered sameLAN for strict x strict: %#v", outProxy)
+	}
+}
+
+// Switch hosts send platform as integer 32 (1<<5); it must match Switch CDN/read queries and be
+// filtered out of Steam queries without mutating the listing payload itself.
+func TestLobbyPlatformInteger32MapsToSwitch(t *testing.T) {
+	s := newServer(identityClient{}, "secret")
+	lobbyPost(t, s, "/lobby/write", switchListing("nx-int-32", s.mintToken("KU_hostHOST"), "KU_hostHOST", "Switch Int World"))
+
+	if rows := rowsOf(t, lobbyPost(t, s, "/lobby/read", `{"query":{"platform":"Switch"}}`)); len(rows) != 1 || rows[0].(map[string]any)["platform"] != float64(32) {
+		t.Fatalf("Switch read did not return platform=32 listing verbatim: %#v", rows)
+	}
+	if rows := rowsOf(t, lobbyPost(t, s, "/lobby/read", `{"query":{"platform":"Steam"}}`)); len(rows) != 0 {
+		t.Fatalf("Steam read should filter out Switch platform=32 listing: %#v", rows)
+	}
 }

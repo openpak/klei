@@ -17,11 +17,12 @@ serves both tiers.
 ## Rewards sessions
 
 Set `REWARDS_EVENTS_URL` (e.g. `http://openpak-rewards:20180`) and `REWARDS_EVENTS_KEY` (or `REWARDS_EVENTS_KEY_FILE`) to report
-`game_sessions.dont-starve-together` events to the rewards service; unset, the reporter is off. `REWARDS_SESSION_MIN` (default `3m`) is how long a
+`game_sessions.dont-starve-together` and the DST milestone metrics (`dst_sessions_hosted`, `dst_party_sessions`, `dst_seasons_played`, `dst_caves_sessions`) to the rewards service; unset, the reporter is off. `REWARDS_SESSION_MIN` (default `3m`) is how long a
 player must share a room with at least one other player. A room is a lobby listing (live, written, host heard within 15 minutes); members come from the host's `players` roster, and a player is counted only if they have logged in through kleid at least once. The Klei-id to BAAS-id map is stored in Postgres (`klei_users`: `ku`, `baas_user_id`, `last_seen`) when `KLEI_DATABASE_URL` is set, upserted on every `LoginViaSwitch` and loaded at start; the pool is capped at 2 connections. Without it the map is memory only.
 
-`KLEI_DATABASE_URL` (Postgres, e.g. `postgres://klei:…@openpak-postgres:5432/klei?sslmode=disable`) keeps the id map and the
-rewards session clock across restarts (tables are created on start; pool of 2). Unset, or if the database is
+`KLEI_DATABASE_URL` (Postgres, e.g. `postgres://klei:…@openpak-postgres:5432/klei?sslmode=disable`) keeps the id map, the
+rewards session/milestone clocks (`klei_session_clock`), and cloud-synced player progression (`klei_keyvalues`: Skill Tree,
+Cookbook, Plant Registry, Scrapbook) across restarts (tables are created on start; pool of 2). Unset, or if the database is
 unreachable, the service logs `ERROR` and runs on memory, retrying the connection every 30 seconds and
 writing pending entries through when it returns.
 
@@ -29,7 +30,7 @@ writing pending entries through when it returns.
 
 `DELETE /internal/accounts/{account_id}/data` on the health listener (`http://openpak-klei:22641`, not routed by Traefik), header `Authorization: Bearer <ACCOUNT_ERASE_KEY>`; key unset answers 503. Needs `ACCOUNT_GRPC_ADDR` + `ACCOUNT_INTERNAL_KEY` (read-only core link lookup: the Klei id is a one-way hash of the BAAS id, so the account's BAAS ids come from its Switch links; without them the call answers 500). Answers `{"service":"klei","rows":N}`.
 
-Erased: `klei_users` rows (KU -> BAAS id), the account's keys in the `klei_session_clock` state, and in memory the display name, game version, BAAS map entry and any lobby listing naming its Klei id. Kept: nothing; kleid stores no authored content (world listings are the hosts' own, ephemeral, and dropped here if they name the player). Run it before the core deletes the links.
+Erased: `klei_users` rows (KU -> BAAS id), `klei_keyvalues` rows, the account's keys across all `klei_session_clock` rows, and in memory the display name, game version, BAAS map entry, key-values cache, Rewards inventory cache, milestone clocks, and any lobby listing naming its Klei id. Kept: nothing; kleid stores no authored content (world listings are the hosts' own, ephemeral, and dropped here if they name the player). Run it before the core deletes the links.
 
 ## Process termination
 

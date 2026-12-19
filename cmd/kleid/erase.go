@@ -8,10 +8,8 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"strings"
 
-	"github.com/jackc/pgx/v5"
 	emit "github.com/openpak/rewards-emit"
 )
 
@@ -31,15 +29,40 @@ func (p *pgKU) eraseBaas(ctx context.Context, baas []string) (int, error) {
 		return 0, err
 	}
 	n := int(t.RowsAffected())
-	var raw string
-	err = tx.QueryRow(ctx, `SELECT state FROM klei_session_clock WHERE metric = $1 FOR UPDATE`, sessionMetric).Scan(&raw)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	kus := make([]string, 0, len(baas))
+	for _, b := range baas {
+		kus = append(kus, kuid(b))
+	}
+	if tkv, err := tx.Exec(ctx, `DELETE FROM klei_keyvalues WHERE ku = ANY($1)`, kus); err != nil {
+		return 0, err
+	} else {
+		n += int(tkv.RowsAffected())
+	}
+	rows, err := tx.Query(ctx, `SELECT metric, state FROM klei_session_clock FOR UPDATE`)
+	if err != nil {
 		return 0, err
 	}
-	if err == nil {
-		out, removed, ok := scrubClock([]byte(raw), baas)
+	type clockRow struct {
+		metric string
+		raw    string
+	}
+	var clocks []clockRow
+	for rows.Next() {
+		var cr clockRow
+		if err := rows.Scan(&cr.metric, &cr.raw); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		clocks = append(clocks, cr)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	for _, cr := range clocks {
+		out, removed, ok := scrubClock([]byte(cr.raw), baas)
 		if ok && removed > 0 {
-			if _, err := tx.Exec(ctx, `UPDATE klei_session_clock SET state = $2, saved_at = now() WHERE metric = $1`, sessionMetric, string(out)); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE klei_session_clock SET state = $2, saved_at = now() WHERE metric = $1`, cr.metric, string(out)); err != nil {
 				return 0, err
 			}
 			n += removed
@@ -107,6 +130,10 @@ func (s *server) Erase(ctx context.Context, account string) (int, error) {
 		}
 	}
 	s.baas.mu.Unlock()
+	s.kv.erase(kus)
+	if s.inv != nil {
+		s.inv.evictKUs(kus)
+	}
 	for ku := range kus {
 		s.names.mu.Lock()
 		delete(s.names.by, ku)
@@ -137,5 +164,8 @@ func (s *server) Erase(ctx context.Context, account string) (int, error) {
 	s.clock.mu.Lock()
 	s.clock.last = nil
 	s.clock.mu.Unlock()
+	if s.milestones != nil {
+		s.milestones.erase(baas)
+	}
 	return n, nil
 }

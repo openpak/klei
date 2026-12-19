@@ -123,6 +123,10 @@ func (s *server) loginViaSwitch(w http.ResponseWriter, r *http.Request) {
 		"Token":    s.mintToken(ku),
 		"UserID":   ku,
 		"Username": name,
+		// v1.31.0 (scripts/playeraccount.lua, main.nso 0x238b44) gates online hosting and joining
+		// on HasPlatformMembership from LoginViaSwitch; omitting it triggers the Switch Online
+		// upsell and blocks every online session.
+		"HasPlatformMembership": true,
 		// Klei's analytics and environment fields. Nothing in the client requires them to carry
 		// anything, and OpenPak has no analytics to point at, so they stay empty and "prod".
 		"AnalyticsJWT":    "",

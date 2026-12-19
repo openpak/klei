@@ -154,6 +154,15 @@ func (r *rewardsInventory) drop(account string) int {
 	return n
 }
 
+// evictKUs deletes cached inventory entries for the erased Klei user ids.
+func (r *rewardsInventory) evictKUs(kus map[string]bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for ku := range kus {
+		delete(r.by, ku)
+	}
+}
+
 // follow drops cached inventories on `entitlement_changed` for this game until ctx ends. It starts at the stream's current
 // position (a restart has an empty cache anyway) and reconnects with the last version it saw.
 func (r *rewardsInventory) follow(ctx context.Context) {

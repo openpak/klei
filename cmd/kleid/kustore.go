@@ -34,6 +34,14 @@ CREATE TABLE IF NOT EXISTS klei_session_clock (
 	metric   text PRIMARY KEY,
 	state    text NOT NULL,
 	saved_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS klei_keyvalues (
+	ku         text NOT NULL,
+	event      text NOT NULL,
+	revision   bigint NOT NULL DEFAULT 1,
+	data       text NOT NULL DEFAULT '{}',
+	updated_at timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (ku, event)
 )`
 
 func openKU(ctx context.Context, url string) (*pgKU, error) {
@@ -155,6 +163,11 @@ func (s *server) connect(ctx context.Context, db interface {
 	if err := s.baas.attach(ctx, db); err != nil {
 		return err
 	}
+	if kvb, ok := db.(kvBacking); ok {
+		if err := s.kv.attach(ctx, kvb); err != nil {
+			return err
+		}
+	}
 	if restore {
 		raw, err := db.loadClock(ctx, sessionMetric)
 		if err != nil {
@@ -169,8 +182,16 @@ func (s *server) connect(ctx context.Context, db interface {
 				s.clock.mu.Unlock()
 			}
 		}
+		if s.milestones != nil {
+			if err := s.milestones.restore(ctx, db); err != nil {
+				return err
+			}
+		}
 	}
 	s.clock.attach(db)
+	if s.milestones != nil {
+		s.milestones.attach(db)
+	}
 	if e, ok := db.(eraseBacking); ok {
 		s.eraser = e
 	}
@@ -197,7 +218,7 @@ func (s *server) startStore(ctx context.Context, url string, sess *emit.Sessions
 		return nil
 	}
 	if err := try(true); err == nil {
-		log.Printf("[klei] state persisted in Postgres (Klei-id map, session clock)")
+		log.Printf("[klei] state persisted in Postgres (Klei-id map, session clock, keyvalues)")
 		return
 	} else {
 		log.Printf("[klei] ERROR Postgres unavailable, running on memory and retrying every 30s: %v", redact.Err(err))

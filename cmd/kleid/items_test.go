@@ -230,12 +230,29 @@ func TestShopSellsRewardsPacksForPoints(t *testing.T) {
 	if cm := inv["CurrencyMap"].(map[string]any); cm["BOLTS"] != float64(100) || len(inv["Items"].([]any)) != 0 {
 		t.Fatalf("inventory: %v", inv)
 	}
-	// Wrong price: the game's price-mismatch error, nothing bought. Right price: Error false and the new balance.
-	if m := call("/iap/DST/PurchaseWithCurrency", `,"ItemType":"pack_wilson_formal","TransID":"t1","ExpectedPrice":50`); m["Error"] != true || m["ErrorCode"] != "E_PRICE_MISMATCH" {
+	// Wrong currency: E_CURRENCY_MISMATCH. Wrong price: E_PRICE_MISMATCH.
+	// Real Switch client sends ExpectedPrice as {"Name":"BOLTS","Amount":80} (v1.31.0 main.nso 0x281c10).
+	if m := call("/iap/DST/PurchaseWithCurrency", `,"ItemType":"pack_wilson_formal","TransID":"t0","ExpectedPrice":{"Name":"SPOOLS","Amount":80}`); m["Error"] != true || m["ErrorCode"] != "E_CURRENCY_MISMATCH" {
+		t.Fatalf("currency mismatch: %v", m)
+	}
+	if m := call("/iap/DST/PurchaseWithCurrency", `,"ItemType":"pack_wilson_formal","TransID":"t1","ExpectedPrice":{"Name":"BOLTS","Amount":50}`); m["Error"] != true || m["ErrorCode"] != "E_PRICE_MISMATCH" {
 		t.Fatalf("price mismatch: %v", m)
 	}
-	if m := call("/iap/DST/PurchaseWithCurrency", `,"ItemType":"pack_wilson_formal","TransID":"t2","ExpectedPrice":80`); m["Error"] != false || m["NewCurrency"] != float64(20) {
+	if m := call("/iap/DST/PurchaseWithCurrency", `,"ItemType":"pack_wilson_formal","TransID":"t2","ExpectedPrice":{"Name":"BOLTS","Amount":80}`); m["Error"] != false || m["Message"] != "Purchase Completed" || m["NewCurrency"] != float64(20) {
 		t.Fatalf("purchase: %v", m)
+	} else {
+		gotItems, _ := m["Items"].([]any)
+		seen := map[string]bool{}
+		for _, it := range gotItems {
+			obj := it.(map[string]any)
+			if _, ok := obj["ItemID"].(float64); !ok {
+				t.Fatalf("purchase item missing numeric ItemID: %v", obj)
+			}
+			seen[obj["ItemType"].(string)] = true
+		}
+		if !seen["wilson_formalp"] || !seen["body_wilson_formalp"] || seen["pack_wilson_formal"] {
+			t.Fatalf("purchase Items did not expand pack: %v", gotItems)
+		}
 	}
 	// The purchase is at once in the inventory: the pack's items (the pack itself is not kept) and the points left.
 	inv = call("/clientitems/DST/GetAllItems", "")
@@ -332,5 +349,73 @@ func TestShopWalletCapability(t *testing.T) {
 		if json.Unmarshal(w.Body.Bytes(), &ep) != nil || ep["OpenPakWallet"] != (pricing == "on") {
 			t.Fatalf("%s: %s", pricing, w.Body.String())
 		}
+	}
+}
+
+func TestKeyValuesCloudSync(t *testing.T) {
+	t.Setenv("KLEI_ITEMS", "rewards")
+	s := newServer(identityClient{}, "secret")
+	ku := kuid("baas-kv-1")
+	tok := s.mintToken(ku)
+
+	postKV := func(path, body string) (int, map[string]any) {
+		w := httptest.NewRecorder()
+		s.route(w, httptest.NewRequest(http.MethodPost, "http://items.kleientertainment.com"+path, strings.NewReader(body)))
+		var m map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &m)
+		return w.Code, m
+	}
+
+	// Unauthenticated writes fail.
+	if code, _ := postKV("/gameevents/DontStarveTogether/KeyValuesSet", `{"Token":"bad","Event":"SKILLTREE","Key":"wilson","Value":"abc"}`); code != 401 {
+		t.Fatalf("unauth KeyValuesSet = %d, want 401", code)
+	}
+	if code, _ := postKV("/gameevents/DontStarveTogether/KeyValuesSetMulti", `{"Token":"bad","Events":{"COOKBOOK":{"a":"1"}}}`); code != 401 {
+		t.Fatalf("unauth KeyValuesSetMulti = %d, want 401", code)
+	}
+
+	// Single set (Skill Tree).
+	if code, _ := postKV("/gameevents/DontStarveTogether/KeyValuesSet", `{"Token":"`+tok+`","Event":"SKILLTREE","Key":"wilson","Value":"v1"}`); code != 200 {
+		t.Fatalf("KeyValuesSet = %d, want 200", code)
+	}
+	// Multi set (Cookbook + PlantRegistry + one invalid event name).
+	code, m := postKV("/gameevents/DontStarveTogether/KeyValuesSetMulti", `{"Token":"`+tok+`","Events":{"COOKBOOK":{"meatballs":"1"},"PLANTREGISTRY":{"carrot":"2"},"bad-event":{"x":"y"}}}`)
+	if code != 200 {
+		t.Fatalf("KeyValuesSetMulti = %d, want 200", code)
+	}
+	failed, _ := m["FailedEvents"].([]any)
+	if len(failed) != 1 || failed[0] != "bad-event" {
+		t.Fatalf("FailedEvents = %v, want [bad-event]", failed)
+	}
+
+	// GetMulti returns Events as an object keyed by event name with NO Error key.
+	code, m = postKV("/gameevents/DontStarveTogether/KeyValuesGetMulti", `{"Token":"`+tok+`","Events":[{"Event":"SKILLTREE","Revision":0},{"Event":"COOKBOOK","Revision":0},{"Event":"SCRAPBOOK0","Revision":0}]}`)
+	if code != 200 {
+		t.Fatalf("KeyValuesGetMulti = %d", code)
+	}
+	if _, hasErr := m["Error"]; hasErr {
+		t.Fatalf("KeyValuesGetMulti must omit Error on success: %v", m)
+	}
+	events, ok := m["Events"].(map[string]any)
+	if !ok {
+		t.Fatalf("Events must be a JSON object map, got %T: %v", m["Events"], m["Events"])
+	}
+	st := events["SKILLTREE"].(map[string]any)
+	if st["Revision"] != float64(1) || st["KeyValues"].(map[string]any)["wilson"] != "v1" {
+		t.Fatalf("SKILLTREE = %v", st)
+	}
+	cb := events["COOKBOOK"].(map[string]any)
+	if cb["Revision"] != float64(1) || cb["KeyValues"].(map[string]any)["meatballs"] != "1" {
+		t.Fatalf("COOKBOOK = %v", cb)
+	}
+	if _, exists := events["SCRAPBOOK0"]; exists {
+		t.Fatalf("unwritten SCRAPBOOK0 should be omitted: %v", events["SCRAPBOOK0"])
+	}
+
+	// Asking with matching revision returns Unchanged: true.
+	_, m = postKV("/gameevents/DontStarveTogether/KeyValuesGetMulti", `{"Token":"`+tok+`","Events":[{"Event":"SKILLTREE","Revision":1}]}`)
+	st = m["Events"].(map[string]any)["SKILLTREE"].(map[string]any)
+	if st["Unchanged"] != true {
+		t.Fatalf("expected Unchanged: true for matching revision, got %v", st)
 	}
 }

@@ -16,15 +16,27 @@ skin_strings.lua. Only item keys and names are used, no art.
     in the original game: origin "store", priced in points); Event and Loyal -> event (earned, not sold); Character is the
     default skin every player owns and is left out.
 """
-import json, re, sys
+import argparse, json, re, sys
 
-scripts, tree, outdir = sys.argv[1], sys.argv[2], sys.argv[3]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("scripts")
+parser.add_argument("tree")
+parser.add_argument("outdir")
+parser.add_argument("--rev", default="dst-1.31.0", help="catalog_rev tag written to import JSONs")
+args = parser.parse_args()
+scripts, tree, outdir, rev = args.scripts, args.tree, args.outdir, args.rev
 sk = open(f"{scripts}/prefabs/skinprefabs.lua", encoding="utf8", errors="replace").read()
 names_src = open(f"{scripts}/skin_strings.lua", encoding="utf8", errors="replace").read()
 i = names_src.index("STRINGS.SKIN_NAMES =")
 j = names_src.index("STRINGS.SKIN_DESCRIPTIONS =")
 names = dict(re.findall(r'^\s*([a-z0-9_]+)\s*=\s*"((?:[^"\\]|\\.)*)"', names_src[i:j], re.M))
-files = set(l.split()[-1] for l in open(tree, encoding="utf8", errors="replace") if l.startswith("File"))
+files = set()
+for l in open(tree, encoding="utf8", errors="replace"):
+    l = l.strip()
+    if l.startswith("File"):
+        files.add(l.split()[-1])
+    elif l.startswith("rom:/"):
+        files.add(l[4:])
 
 RARITY = {"HeirloomElegant": ("legendary", "earned"), "HeirloomDistinguished": ("legendary", "earned"),
           "HeirloomSpiffy": ("legendary", "earned"), "HeirloomClassy": ("legendary", "earned"),
@@ -98,7 +110,7 @@ for key, body in re.findall(r'^\t(pack_[a-z0-9_]+) =\n\t\{(.*?)\n\t\},', misc, r
     pack_items.append({"game_ref": key, "slot": "pack", "name": names.get(key) or key, "rarity": rarity, "origin": "store" if sold else "earned",
                        "deliverable": ok, "platforms": ["switch"], "grants": outs, "requires": needs})
 pack_items.sort(key=lambda x: x["game_ref"])
-json.dump({"catalog_rev": "dst-1.29.0", "items": out}, open(f"{outdir}/dst-import.json", "w"), indent=0)
-json.dump({"catalog_rev": "dst-1.29.0", "items": pack_items}, open(f"{outdir}/dst-packs-import.json", "w"), indent=0)
+json.dump({"catalog_rev": rev, "items": out}, open(f"{outdir}/dst-import.json", "w"), indent=0)
+json.dump({"catalog_rev": rev, "items": pack_items}, open(f"{outdir}/dst-packs-import.json", "w"), indent=0)
 json.dump(packs, open(f"{outdir}/dst-packs.json", "w"), indent=0, sort_keys=True)
 print(f"skins {len(out)} deliverable {sum(1 for x in out if x['deliverable'])} skipped {skipped}; packs {len(pack_items)} deliverable {sum(1 for x in pack_items if x['deliverable'])}", file=sys.stderr)

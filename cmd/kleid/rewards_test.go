@@ -132,9 +132,11 @@ func TestExpiredListingIsNoRoom(t *testing.T) {
 }
 
 type memBacking struct {
-	m     map[string]string
-	clock []byte
-	down  bool
+	m      map[string]string
+	clocks map[string][]byte
+	clock  []byte
+	kv     map[kvKey]kvRecord
+	down   bool
 }
 
 func (b *memBacking) upsert(_ context.Context, ku, baas string) error {
@@ -151,14 +153,47 @@ func (b *memBacking) load(context.Context) (map[string]string, error) {
 	}
 	return out, nil
 }
-func (b *memBacking) saveClock(_ context.Context, _ string, raw []byte) error {
+func (b *memBacking) saveClock(_ context.Context, metric string, raw []byte) error {
 	if b.down {
 		return errors.New("db down")
 	}
-	b.clock = raw
+	if metric == sessionMetric {
+		b.clock = raw
+	}
+	if b.clocks == nil {
+		b.clocks = map[string][]byte{}
+	}
+	b.clocks[metric] = raw
 	return nil
 }
-func (b *memBacking) loadClock(context.Context, string) ([]byte, error) { return b.clock, nil }
+func (b *memBacking) loadClock(_ context.Context, metric string) ([]byte, error) {
+	if b.clocks != nil {
+		if raw, ok := b.clocks[metric]; ok {
+			return raw, nil
+		}
+	}
+	if metric == sessionMetric {
+		return b.clock, nil
+	}
+	return nil, nil
+}
+func (b *memBacking) loadKV(context.Context) (map[kvKey]kvRecord, error) {
+	out := map[kvKey]kvRecord{}
+	for k, v := range b.kv {
+		out[k] = kvRecord{Revision: v.Revision, Data: cloneKVMap(v.Data)}
+	}
+	return out, nil
+}
+func (b *memBacking) upsertKV(_ context.Context, ku, event string, rev int64, data map[string]string) error {
+	if b.down {
+		return errors.New("db down")
+	}
+	if b.kv == nil {
+		b.kv = map[kvKey]kvRecord{}
+	}
+	b.kv[kvKey{ku: ku, event: event}] = kvRecord{Revision: rev, Data: cloneKVMap(data)}
+	return nil
+}
 
 // A login is written through, and a fresh process that loads the store maps the roster again.
 func TestKUMapSurvivesRestart(t *testing.T) {
@@ -281,4 +316,46 @@ func TestPostgresRestart(t *testing.T) {
 	if len(sess2.State().Since) != 2 {
 		t.Fatalf("clock lost across restart: %+v", sess2.State())
 	}
+}
+
+func TestDSTMilestoneRewards(t *testing.T) {
+	s := newServer(identityClient{}, "secret")
+	baas := []string{"baas-1", "baas-2", "baas-3", "baas-4"}
+	kus := make([]string, len(baas))
+	for i, b := range baas {
+		kus[i] = kuid(b)
+		s.baas.set(kus[i], b)
+	}
+	roster := `return { {netid="` + kus[0] + `"}, {netid="` + kus[1] + `"}, {netid="` + kus[2] + `"}, {netid="` + kus[3] + `"} }`
+	lobbyPost(t, s, "/lobby/write", `{"__rowId":"r1","name":"w","platform":32,"host":"`+kus[0]+`","season":"winter","secondaries":{"Caves":{}},"players":`+jsonQuote(roster)+`}`)
+
+	f, rw := newFakeRewards(t)
+	tr := newDSTRewardsTracker(rw, 3*time.Minute)
+	now := time.Now()
+	if n := tr.tick(now, s.dstRoomSnapshots(now)); n != 0 {
+		t.Fatalf("initial tick emitted %d", n)
+	}
+	if n := tr.tick(now.Add(2*time.Minute), s.dstRoomSnapshots(now.Add(2*time.Minute))); n != 0 {
+		t.Fatalf("2m tick emitted %d", n)
+	}
+	// At 3m+: 1 hosted (host only) + 4 party + 4 winter season + 4 caves = 13 events.
+	if n := tr.tick(now.Add(3*time.Minute+time.Second), s.dstRoomSnapshots(now.Add(3*time.Minute+time.Second))); n != 13 {
+		t.Fatalf("3m tick emitted %d, want 13", n)
+	}
+	if n := tr.tick(now.Add(5*time.Minute), s.dstRoomSnapshots(now.Add(5*time.Minute))); n != 0 {
+		t.Fatalf("repeat tick emitted %d, want 0", n)
+	}
+	ev := f.drain(t, rw)
+	counts := map[string]int{}
+	for _, e := range ev {
+		counts[e["metric"].(string)]++
+	}
+	if counts[metricHosted] != 1 || counts[metricParty] != 4 || counts[metricSeasons] != 4 || counts[metricCaves] != 4 {
+		t.Fatalf("metric counts = %v", counts)
+	}
+}
+
+func jsonQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }

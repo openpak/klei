@@ -1,5 +1,14 @@
 # Changelog — klei
 
+## v0.11.0 — 2026-12-19
+
+- Support Don't Starve Together Switch **v1.31.0** (`openpak/prds#626`): return `"HasPlatformMembership": true` in `POST /login/LoginViaSwitch` so v1.31.0's `PlayerAccount:CanJoinOnlineSessions()` allows online hosting and joining.
+- Fix in-game Shop checkout (`POST /iap/DST/PurchaseWithCurrency`): parse Switch's `ExpectedPrice` object (`{"Name": "BOLTS", "Amount": N}`, rejecting non-`BOLTS` currencies with `E_CURRENCY_MISMATCH`) and return `"Message": "Purchase Completed"` plus the expanded `"Items"` array so purchases succeed and deliver items immediately.
+- Implement Postgres-backed cloud sync for `KeyValuesGetMulti` (returning `Events` as an object map without `Error`), `KeyValuesSet`, and `KeyValuesSetMulti` (`COOKBOOK`, `PLANTREGISTRY`, `SKILLTREE`, `SCRAPBOOK0..15`, `GENERIC_KV`), scrubbed on account erasure alongside the in-memory Rewards inventory cache.
+- Emit additional DST Rewards milestone metrics (`dst_sessions_hosted`, `dst_party_sessions`, `dst_seasons_played`, `dst_caves_sessions`) on qualifying multiplayer sessions.
+- Map Switch's numeric `platform: 32` to `"Switch"` for lobby filtering and prevent Podman internal proxy IPs (`10.89.0.0/16`) without `X-Forwarded-For` from falsely triggering the `sameLAN` NAT bypass.
+- Update `tools/catalog/gen_catalog.py` (default `dst-1.31.0`, `hactool --listromfs` support) and `tools/wallet/build.py` (auto-detect Galette build cache directory for v1.29.0 and v1.31.0).
+
 ## v0.10.2 — 2026-12-15
 
 - Bind each lobby `__rowId` to its creator identity/token (without exposing it in read responses) and return `403 Forbidden` for non-owner `/lobby/write`, `/lobby/update`, `/lobby/keepAlive`, and `/lobby/delete` requests.

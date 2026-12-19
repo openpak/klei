@@ -1,6 +1,6 @@
 # Optional DST Shop refresh for Harbor
 
-This tool adds a balance refresh to the Switch 1.29.0 Shop. Use Python 3.9+
+This tool adds a balance refresh to the Switch 1.29.0 and 1.31.0 Shop. Use Python 3.9+
 and your own extracted, updated RomFS. The generated file contains game
 code. Keep it private and outside the repository.
 
