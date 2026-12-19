@@ -1,5 +1,9 @@
 # Changelog — klei
 
+## v0.11.1 — 2026-12-19
+
+- Route Rewards adapter calls (`/internal/v1/adapter/shop`, `/inventory`, `/redeem`) to `REWARDS_ADAPTER_URL` (falling back to `SHOP_CORE_REWARDS_URL`, then `REWARDS_EVENTS_URL`) so DST Shop and inventory reach `openpak-rewards` directly when `REWARDS_EVENTS_URL` points at `openpak-emitd`.
+
 ## v0.11.0 — 2026-12-19
 
 - Support Don't Starve Together Switch **v1.31.0** (`openpak/prds#626`): return `"HasPlatformMembership": true` in `POST /login/LoginViaSwitch` so v1.31.0's `PlayerAccount:CanJoinOnlineSessions()` allows online hosting and joining.

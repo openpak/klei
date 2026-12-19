@@ -85,9 +85,14 @@ type rewardsInventory struct {
 	shopUntil time.Time
 }
 
-// newRewardsInventory reads REWARDS_EVENTS_URL and REWARDS_EVENTS_KEY (the same pair the reward-event emitter uses).
+// newRewardsInventory reads the Rewards adapter URL (REWARDS_ADAPTER_URL, falling back to
+// SHOP_CORE_REWARDS_URL and REWARDS_EVENTS_URL) and REWARDS_EVENTS_KEY. Separating the adapter
+// URL from REWARDS_EVENTS_URL lets event emission go through emitd while /internal/v1/adapter/*
+// calls (shop, inventory, redeem) reach rewards directly.
 func newRewardsInventory() *rewardsInventory {
-	base, key := strings.TrimRight(os.Getenv("REWARDS_EVENTS_URL"), "/"), os.Getenv("REWARDS_EVENTS_KEY")
+	base := firstEnv("REWARDS_ADAPTER_URL", "SHOP_CORE_REWARDS_URL", "REWARDS_EVENTS_URL")
+	base = strings.TrimRight(base, "/")
+	key := os.Getenv("REWARDS_EVENTS_KEY")
 	if key == "" {
 		if f := os.Getenv("REWARDS_EVENTS_KEY_FILE"); f != "" {
 			if b, err := os.ReadFile(f); err == nil {
@@ -99,6 +104,15 @@ func newRewardsInventory() *rewardsInventory {
 		return nil
 	}
 	return &rewardsInventory{base: base, key: key, http: &http.Client{Timeout: 4 * time.Second}, now: time.Now, by: map[string]invEntry{}}
+}
+
+func firstEnv(names ...string) string {
+	for _, n := range names {
+		if v := strings.TrimSpace(os.Getenv(n)); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func (r *rewardsInventory) wallet() emit.Wallet {

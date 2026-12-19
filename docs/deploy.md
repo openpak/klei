@@ -16,8 +16,8 @@ serves both tiers.
 
 ## Rewards sessions
 
-Set `REWARDS_EVENTS_URL` (e.g. `http://openpak-rewards:20180`) and `REWARDS_EVENTS_KEY` (or `REWARDS_EVENTS_KEY_FILE`) to report
-`game_sessions.dont-starve-together` and the DST milestone metrics (`dst_sessions_hosted`, `dst_party_sessions`, `dst_seasons_played`, `dst_caves_sessions`) to the rewards service; unset, the reporter is off. `REWARDS_SESSION_MIN` (default `3m`) is how long a
+Set `REWARDS_EVENTS_URL` (e.g. `http://openpak-emitd:20185` for the spooler or `http://openpak-rewards:20180`) and `REWARDS_EVENTS_KEY` (or `REWARDS_EVENTS_KEY_FILE`) to report
+`game_sessions.dont-starve-together` and the DST milestone metrics (`dst_sessions_hosted`, `dst_party_sessions`, `dst_seasons_played`, `dst_caves_sessions`) to the rewards service; unset, the reporter is off. When `REWARDS_EVENTS_URL` points at `emitd`, set `REWARDS_ADAPTER_URL` (e.g. `http://openpak-rewards:20180`; falls back to `SHOP_CORE_REWARDS_URL`, then `REWARDS_EVENTS_URL`) so `/internal/v1/adapter/*` Shop, inventory, and redeem calls reach `openpak-rewards` directly. `REWARDS_SESSION_MIN` (default `3m`) is how long a
 player must share a room with at least one other player. A room is a lobby listing (live, written, host heard within 15 minutes); members come from the host's `players` roster, and a player is counted only if they have logged in through kleid at least once. The Klei-id to BAAS-id map is stored in Postgres (`klei_users`: `ku`, `baas_user_id`, `last_seen`) when `KLEI_DATABASE_URL` is set, upserted on every `LoginViaSwitch` and loaded at start; the pool is capped at 2 connections. Without it the map is memory only.
 
 `KLEI_DATABASE_URL` (Postgres, e.g. `postgres://klei:…@openpak-postgres:5432/klei?sslmode=disable`) keeps the id map, the

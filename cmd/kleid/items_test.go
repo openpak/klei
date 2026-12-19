@@ -419,3 +419,17 @@ func TestKeyValuesCloudSync(t *testing.T) {
 		t.Fatalf("expected Unchanged: true for matching revision, got %v", st)
 	}
 }
+
+func TestRewardsInventoryPrefersAdapterURL(t *testing.T) {
+	t.Setenv("REWARDS_EVENTS_KEY", "secret")
+	t.Setenv("REWARDS_EVENTS_URL", "http://openpak-emitd:20185/")
+	t.Setenv("SHOP_CORE_REWARDS_URL", "http://openpak-rewards:20180/")
+	t.Setenv("REWARDS_ADAPTER_URL", "")
+	if got := newRewardsInventory().base; got != "http://openpak-rewards:20180" {
+		t.Fatalf("fallback base = %q, want http://openpak-rewards:20180", got)
+	}
+	t.Setenv("REWARDS_ADAPTER_URL", "http://rewards-direct:20180/")
+	if got := newRewardsInventory().base; got != "http://rewards-direct:20180" {
+		t.Fatalf("explicit base = %q, want http://rewards-direct:20180", got)
+	}
+}
